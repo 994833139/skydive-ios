@@ -117,6 +117,19 @@ struct GlideHome: View {
                         }.accessibilityLabel("Settings")
                         .padding(.top,14).disabled(live.active || account.busy || reconnect != nil)
                     }
+                if live.active, let reply = live.assistantReply {
+                    HStack(alignment:.top,spacing:12) {
+                        Image(systemName:"bubble.left.fill").accessibilityHidden(true)
+                        Text(verbatim:reply)
+                            .font(.body.weight(.semibold)).multilineTextAlignment(.leading)
+                            .lineLimit(textSize.isAccessibilitySize ? nil : 5)
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(16).background(ink,in:RoundedRectangle(cornerRadius:20))
+                    .padding(.top,16)
+                    .transition(.move(edge:.top).combined(with:.opacity))
+                }
                 Spacer(minLength:compact ? 12 : 30)
                 let d = min(orbSize,geo.size.width*0.46,geo.size.height*(compact ? 0.15 : 0.25))
                 SkydiveBloom(size:d,listening:live.streaming,
@@ -212,6 +225,7 @@ struct GlideHome: View {
             }
         }
         .multilineTextAlignment(.center).foregroundStyle(ink).tint(blue)
+        .animation(reduceMotion ? nil : .easeOut(duration:0.22),value:live.assistantReply)
         .background(LinearGradient(colors:[Color(red:0.88,green:0.94,blue:1),Color(red:0.98,green:0.99,blue:1)],startPoint:.top,endPoint:.bottom).ignoresSafeArea())
         .preferredColorScheme(.light)
         .sensoryFeedback(.impact(weight:.light,intensity:0.75),trigger:live.connected) { was, now in !was && now }
@@ -336,7 +350,9 @@ private struct SkydiveSettings: View {
                     }
                 }
                 Section {
-                    LabeledContent("Skydive",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")
+                    let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—"
+                    let build = Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "—"
+                    LabeledContent("Skydive",value:"\(version) (build \(build))")
                 } footer: {
                     Text("An unofficial client for personal use.")
                 }

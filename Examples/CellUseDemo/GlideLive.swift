@@ -34,7 +34,24 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     @ObservationIgnored private var callFactory: RTCPeerConnectionFactory?
     private(set) var active = false
     private(set) var connected = false
-    private(set) var message = ""
+    private var sessionMessage = ""
+    private var controlWait: SkydiveAttributes.Phase?
+    private var controlWaitSince: TimeInterval?
+    private(set) var assistantReply: String?
+    var message: String {
+        switch controlWait {
+        case .waitingForScreen:
+            "Waiting for an updated screen before tapping again. If it stays stuck, tap Stop session and try again."
+        case .waitingForTouch:
+            "Waiting for touch control to reconnect. If it stays stuck, tap Stop session and try again."
+        case .holdUpright:
+            "Hold your iPhone upright to resume touch control."
+        case .safetyCheck:
+            "Skydive is waiting for a safety check before tapping again."
+        default:
+            sessionMessage
+        }
+    }
     private(set) var inputs = 0
     @ObservationIgnored private let activity = SessionActivity()
     private var run: Task<Void,Never>?
@@ -100,7 +117,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         guard paused else { return }
         if needsUnmute {
             do { try AVAudioApplication.shared.setInputMuted(false) }
-            catch { message = "Couldn’t unmute Skydive."; return }
+            catch { sessionMessage = "Couldn’t unmute Skydive. Check your microphone, then try again."; return }
         }
         resume(model)
     }
@@ -143,7 +160,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         audioMonitor?.cancel()
         audioReady = false
         quietInput = false
-        message = "Starting the microphone…"
+        sessionMessage = "Starting the microphone…"
         guard let pc = peer else { return }
         audioMonitor = Task {
             var health = AudioHealth(now:ProcessInfo.processInfo.systemUptime)
@@ -162,9 +179,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 guard !Task.isCancelled, streaming, peer === pc else { return }
                 recordInput()
                 if AVAudioApplication.shared.isInputMuted {
-                    pause()
-                    needsUnmute = true
-                    message = "Skydive’s microphone is muted."
+                    pause(.microphoneMuted)
                     return
                 }
                 diagnostics.media(audio:counters.audioPackets,video:counters.videoPackets,
@@ -179,13 +194,15 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         diagnostics.firstSound()
                         audioReady = true
                         quietInput = false
-                        message = "What would you like to do?"
+                        sessionMessage = "What would you like to do?"
+                        updateActivityStatus()
                     }
                 case .quiet:
                     if !quietInput {
                         audioReady = false
                         quietInput = true
-                        message = "Try Voice Memos with Skydive closed. If that’s silent too, restart your iPhone."
+                        sessionMessage = "Try Voice Memos with Skydive closed. If that’s silent too, restart your iPhone."
+                        updateActivityStatus()
                     }
                 case .noVideo:
                     stop("Your screen wasn’t sending. Start a new session to retry.", .connectionFailed)
@@ -194,7 +211,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     audioReady = false
                     quietInput = false
                     diagnostics.restartedAudio()
-                    message = "Reconnecting the microphone…"
+                    sessionMessage = "Reconnecting the microphone…"
                     microphone?.isEnabled = false
                     capture?.stopCapture()
                     do {
@@ -225,12 +242,14 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         stop("The microphone stopped sending audio. Start a new session to retry.", .connectionFailed)
     }
 
-    func pause() {
+    func pause(_ reason: SkydiveAttributes.Phase = .paused) {
         guard streaming else { return }
         transition = UUID()
         cancelContact()
         armed = false
         paused = true
+        needsUnmute = reason == .microphoneMuted
+        updateControlWait(nil)
         shareAfter = .distantFuture
         frameTime = .distantPast
         audioMonitor?.cancel(); audioMonitor = nil; audioReady = false
@@ -239,8 +258,32 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         recordInput()
         try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
         diagnostics.sharing(false)
-        activity.update(.paused)
-        message = "Your screen and microphone are off."
+        activity.update(reason)
+        switch reason {
+        case .microphoneMuted:
+            sessionMessage = "The microphone is muted. Tap Unmute and resume to continue."
+        case .audioInterrupted:
+            sessionMessage = "iOS interrupted the microphone. Tap Resume when you’re ready."
+        default:
+            sessionMessage = "Your screen and microphone are off. Tap Resume to continue."
+        }
+    }
+
+    private func updateControlWait(_ reason: SkydiveAttributes.Phase?) {
+        if reason != nil {
+            let now = ProcessInfo.processInfo.systemUptime
+            if controlWaitSince == nil { controlWaitSince = now }
+            guard let since = controlWaitSince, now - since >= 1.5 else { return }
+        } else {
+            controlWaitSince = nil
+        }
+        guard controlWait != reason else { return }
+        controlWait = reason
+        updateActivityStatus()
+    }
+
+    private func updateActivityStatus() {
+        if streaming { activity.update(controlWait ?? (quietInput ? .noSound : .sharing)) }
     }
 
     func background(_ value: Bool) {
@@ -264,7 +307,14 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         cancelContact()
         recordInput()
         capture?.stopCapture()
-        activity.end()
+        let finalStatus: SkydiveAttributes.Phase? = switch end {
+        case .stopped, .hangup: nil
+        case .phoneDisconnected: .phoneDisconnected
+        case .channelClosed, .serviceEnded, .serviceError: .serviceDisconnected
+        case .confirmation: .confirmationNeeded
+        default: .sessionFailed
+        }
+        activity.end(finalStatus)
         diagnostics.finish(end)
         if let usageAccount { diagnostics.measureEnd(usageAccount) }
         needsUnmute = false
@@ -292,15 +342,17 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         capture = nil
         try? AVAudioSession.sharedInstance().setPreferredInput(nil)
         try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
-        message = end == .stopped || end == .hangup ? "" : reason
+        updateControlWait(nil)
+        assistantReply = nil
+        sessionMessage = end == .stopped || end == .hangup ? "" : reason
     }
 
     func start(_ model: ProbeModel, _ account: GlideAccount, meter: Task<AccountUsage?,Never>, tappedAt: Double) {
         guard !active, model.canArmControlDemo, let session = model.session,
               let frame = model.latestFrame, frame.image.height > frame.image.width else {
-            message = "Connect your iPhone in portrait first."; return
+            sessionMessage = "Connect your iPhone in portrait first."; return
         }
-        active = true; message = "Connecting…"; device = session
+        active = true; sessionMessage = "Connecting…"; device = session
         frameModel = model
         origin = ProcessInfo.processInfo.systemUptime
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast
@@ -320,7 +372,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             Task { @MainActor in
                 guard let self, self.generation == id else { return }
                 self.diagnostics.interruption()
-                if self.streaming { self.pause() }
+                if self.streaming { self.pause(.audioInterrupted) }
             }
         }
         run = Task {
@@ -412,6 +464,22 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     background: streaming && leftApp == model.backgrounded && Date() > shareAfter,
                     inputReady: model.inputReady,
                     freshFrame: frame.map { valid($0) && $0.metadata.receivedAt > shareAfter } ?? false)
+                let waitReason: SkydiveAttributes.Phase?
+                if !streaming || state == .disconnected {
+                    waitReason = nil
+                } else if checking {
+                    waitReason = .safetyCheck
+                } else if frame.map({ $0.metadata.orientation != .portrait }) == true {
+                    waitReason = .holdUpright
+                } else if !model.inputReady {
+                    waitReason = .waitingForTouch
+                } else if state == .paused || feedback.pending != nil {
+                    waitReason = .waitingForScreen
+                } else {
+                    waitReason = nil
+                }
+                updateControlWait(waitReason)
+                activity.refreshIfNeeded()
                 // App transitions and the deliberate post-input hold aren't capture stalls.
                 diagnostics.tick(unavailable:state == .paused && streaming && Date() > shareAfter &&
                                  leftApp == model.backgrounded && (frame == nil || frame.map(valid) == false))
@@ -503,6 +571,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         case "session.closed","error":
             failure = event["type"] as? String == "error" ? .serviceError : .serviceEnded
             throw GlideError("Skydive ended the session.")
+        case "annotations.clear", "computer.annotations.clear":
+            assistantReply = nil
+            activity.showReply(nil)
+            return
         case "computer.commands": diagnostics.batch()
         default: return
         }
@@ -512,6 +584,23 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             guard let id = item["command_id"] as? String, !id.isEmpty,
                   let body = item["command"] as? [String:Any] else { throw GlideError("Invalid command.") }
             if let result = receipts[id] { results.append(result); continue }
+            if let reply = GlideReply(command:body) {
+                let timestamp = Int((ProcessInfo.processInfo.systemUptime-origin)*1e6)
+                var receipt: [String:Any] = ["command_id":id,"status":"succeeded","timestamp":timestamp]
+                if streaming {
+                    switch reply {
+                    case .text(let text): assistantReply = text
+                    case .clear: assistantReply = nil
+                    }
+                    activity.showReply(assistantReply,alertUser:leftApp || model.backgrounded)
+                } else {
+                    receipt["status"] = "failed"
+                    receipt["code"] = "execution_failed"
+                }
+                receipts[id] = receipt
+                results.append(receipt)
+                continue
+            }
             let kind = body["type"] as? String
             let began = ProcessInfo.processInfo.systemUptime
             let actionKind: GlideReport.Kind = GlideCursor.requestsHome(body) ? .home : .init(command:kind)

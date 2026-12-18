@@ -1,6 +1,25 @@
 import Foundation
 import CellUse
 
+enum GlideReply: Equatable {
+    case text(String), clear
+
+    init?(command: [String:Any]) {
+        switch command["type"] as? String {
+        case "computer.annotations.clear", "annotations.clear":
+            self = .clear
+        case "computer.ink":
+            guard command["tool"] as? String == "text1", let raw = command["text"] as? String else { return nil }
+            let bounded = String(decoding:raw.utf8.prefix(800),as:UTF8.self)
+            let text = bounded.split(whereSeparator: \.isWhitespace).joined(separator:" ")
+            guard !text.isEmpty else { return nil }
+            self = .text(String(text.prefix(220)))
+        default:
+            return nil
+        }
+    }
+}
+
 struct GlideCursor {
     let width: Int
     let height: Int
