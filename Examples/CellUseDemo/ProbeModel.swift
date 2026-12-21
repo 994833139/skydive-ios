@@ -16,8 +16,12 @@ import Vision
 
 @MainActor @Observable
 final class ProbeModel {
-    @ObservationIgnored let localConnection = CellUseTunnelController(
-        providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel")
+    @ObservationIgnored let localConnection: CellUseTunnelController = {
+        let controller = CellUseTunnelController(
+            providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel")
+        controller.proxyShareLink = ProxySelection.read()
+        return controller
+    }()
     private(set) var advertising = false
     private(set) var pairedNow = false
     private(set) var justPairedDevice: DeviceSummary?

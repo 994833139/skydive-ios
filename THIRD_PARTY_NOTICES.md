@@ -43,3 +43,10 @@ The Skydive icon, mark, and visual references are from Skydive bundled with
 the ChatGPT macOS app. The app and README use those assets for this personal
 build. The repository's code license does not grant rights to third-party
 artwork or trademarks.
+
+## Optional embedded Xray (enhanced branch)
+
+- libXray v26.11.9 — MIT; source and binary release: https://github.com/XTLS/libXray/tree/v26.11.9
+- Xray-core v26.11.9 — MPL-2.0; corresponding source: https://github.com/XTLS/Xray-core/tree/v26.11.9
+
+The build downloads the official libXray release archive and includes both license texts and source locations in the app. The core is unmodified.

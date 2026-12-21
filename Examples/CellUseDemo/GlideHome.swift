@@ -369,6 +369,9 @@ private struct SkydiveSettings: View {
                     Button { destination = .phone } label: {
                         Label("Phone control",systemImage:"iphone")
                     }
+                    NavigationLink { ProxySettings(model: model) } label: {
+                        Label("Built-in proxy", systemImage: "network")
+                    }
                     NavigationLink {
                         Form {
                             Section("Set up the Action Button") {

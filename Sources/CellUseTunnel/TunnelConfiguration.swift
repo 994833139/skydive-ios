@@ -4,11 +4,12 @@ import Foundation
 public struct TunnelConfiguration: Equatable, Sendable {
     public let interfaceAddress: String
     public let deviceAddress: String
+    public let proxyEnabled: Bool
 
     public static let standard = try! TunnelConfiguration(
         interfaceAddress: "10.7.1.1", deviceAddress: "10.7.0.1")
 
-    public init(interfaceAddress: String, deviceAddress: String) throws {
+    public init(interfaceAddress: String, deviceAddress: String, proxyEnabled: Bool = false) throws {
         guard let local = Self.octets(interfaceAddress),
               let peer = Self.octets(deviceAddress),
               Self.isPrivate(local), Self.isPrivate(peer), local != peer else {
@@ -16,11 +17,12 @@ public struct TunnelConfiguration: Equatable, Sendable {
         }
         self.interfaceAddress = interfaceAddress
         self.deviceAddress = deviceAddress
+        self.proxyEnabled = proxyEnabled
     }
 
     var providerValues: [String: String] {
         ["cellUseTunnelVersion": "1", "interfaceAddress": interfaceAddress,
-         "deviceAddress": deviceAddress]
+         "deviceAddress": deviceAddress, "proxyEnabled": proxyEnabled ? "1" : "0"]
     }
 
     init(providerValues: [String: Any]?) throws {
@@ -30,7 +32,7 @@ public struct TunnelConfiguration: Equatable, Sendable {
               let peer = values["deviceAddress"] as? String else {
             throw TunnelError.invalidConfiguration
         }
-        try self.init(interfaceAddress: local, deviceAddress: peer)
+        try self.init(interfaceAddress: local, deviceAddress: peer, proxyEnabled: values["proxyEnabled"] as? String == "1")
     }
 
     static func octets(_ address: String) -> [UInt8]? {

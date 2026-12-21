@@ -3,6 +3,12 @@ import Foundation
 @preconcurrency import NetworkExtension
 import Darwin
 
+/// The extension implements the engine; the Swift package remains independently testable.
+public protocol CellUseProxyEngine: AnyObject {
+    func submit(_ packet: Data, family: Int32)
+    func stop()
+}
+
 /// Subclass in your app's packet-tunnel extension and select it as the principal class.
 open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     // All mutable provider state is confined to this queue. Generation checks
@@ -10,10 +16,17 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
     private let queue = DispatchQueue(label: "dev.celluse.packet-route")
     private var generation: UUID?
     private var route: LocalPacketRoute?
+    private var proxy: (any CellUseProxyEngine)?
+
+    open func startProxy(link: String, queue: DispatchQueue,
+                         receive: @escaping @Sendable (Data, Int32) -> Void) throws -> any CellUseProxyEngine {
+        throw TunnelError.invalidConfiguration
+    }
 
     open override func startTunnel(options: [String: NSObject]?,
                                    completionHandler: @escaping (Error?) -> Void) {
         let completion = StartCompletion(completionHandler)
+        let link = options?["skydiveProxyLink"] as? String
         queue.async {
             do {
                 guard let tunnelProtocol = self.protocolConfiguration as? NETunnelProviderProtocol else {
@@ -28,10 +41,28 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
                                          subnetMasks: ["255.255.255.255"])
                 ipv4.includedRoutes = [NEIPv4Route(destinationAddress: configuration.deviceAddress,
                                                   subnetMask: "255.255.255.255")]
-                ipv4.excludedRoutes = [.default()]
+                if configuration.proxyEnabled {
+                    guard let link, !link.isEmpty else { throw TunnelError.invalidConfiguration }
+                    ipv4.includedRoutes = [.default()]
+                    let ipv6 = NEIPv6Settings(addresses: ["fd7a:736b:7964::1"], networkPrefixLengths: [64])
+                    ipv6.includedRoutes = [.default()]
+                    settings.ipv6Settings = ipv6
+                    let dns = NEDNSSettings(servers: ["1.1.1.1", "1.0.0.1"])
+                    dns.matchDomains = [""]
+                    settings.dnsSettings = dns
+                    self.proxy = try self.startProxy(link: link, queue: self.queue) { [weak self] packet, family in
+                        guard let self, self.generation == id else { return }
+                        if !self.packetFlow.writePackets([packet], withProtocols: [NSNumber(value: family)]) {
+                            self.invalidate()
+                            self.cancelTunnelWithError(TunnelError.packetWriteFailed)
+                        }
+                    }
+                } else {
+                    ipv4.excludedRoutes = [.default()]
+                }
                 settings.ipv4Settings = ipv4
                 settings.mtu = 1500
-                // No DNS, IPv6 or default-route interception; no external server.
+                // Default-route interception is opt-in only.
                 self.setTunnelNetworkSettings(settings) { error in
                     self.queue.async {
                         guard self.generation == id else {
@@ -39,8 +70,7 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
                             return
                         }
                         if let error {
-                            self.generation = nil
-                            self.route = nil
+                            self.invalidate()
                             completion.call(error)
                             return
                         }
@@ -49,8 +79,7 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
                     }
                 }
             } catch {
-                self.generation = nil
-                self.route = nil
+                self.invalidate()
                 completion.call(error)
             }
         }
@@ -62,13 +91,16 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
             self.queue.async {
                 guard self.generation == id, let route = self.route else { return }
                 var reflected: [Data] = []
-                for (packet, family) in zip(packets, families) where family.int32Value == AF_INET {
-                    if let output = route.reflect(packet) { reflected.append(output) }
+                for (packet, family) in zip(packets, families) {
+                    if family.int32Value == AF_INET, let output = route.reflect(packet) {
+                        reflected.append(output)
+                    } else if family.int32Value == AF_INET || family.int32Value == AF_INET6 {
+                        self.proxy?.submit(packet, family: family.int32Value)
+                    }
                 }
                 if !reflected.isEmpty && !self.packetFlow.writePackets(
                     reflected, withProtocols: reflected.map { _ in NSNumber(value: AF_INET) }) {
-                    self.generation = nil
-                    self.route = nil
+                    self.invalidate()
                     self.cancelTunnelWithError(TunnelError.packetWriteFailed)
                     return
                 }
@@ -77,12 +109,18 @@ open class CellUsePacketTunnelProvider: NEPacketTunnelProvider, @unchecked Senda
         }
     }
 
+    private func invalidate() {
+        generation = nil
+        route = nil
+        proxy?.stop()
+        proxy = nil
+    }
+
     open override func stopTunnel(with reason: NEProviderStopReason,
                                   completionHandler: @escaping () -> Void) {
         let completion = StopCompletion(completionHandler)
         queue.async {
-            self.generation = nil
-            self.route = nil
+            self.invalidate()
             completion.call()
         }
     }

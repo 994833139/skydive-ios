@@ -60,6 +60,11 @@ targets:
     dependencies:
       - package: CellUse
         product: CellUseTunnel
+      - framework: .build/xray/LibXray.xcframework
+        embed: false
+      - sdk: libresolv.tbd
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
     settings:
       base:
         INFOPLIST_FILE: Templates/EmbeddedTunnel/Info.plist
@@ -94,6 +99,9 @@ targets:
       - path: Examples/CellUseDemo
       - path: Examples/SharedBrand
       - path: Runtime/Sources/PhoneProbeRouting
+      - path: .build/xray/Licenses
+        buildPhase: resources
+        type: folder
       - path: THIRD_PARTY_NOTICES.md
         buildPhase: resources
       - path: LICENSE

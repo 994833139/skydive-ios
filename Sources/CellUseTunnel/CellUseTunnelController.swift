@@ -10,6 +10,8 @@ public final class CellUseTunnelController {
     private var manager: NETunnelProviderManager?
     private var busy = false
     private var cancelled = false
+    /// The selected node is sent only as a transient tunnel start option.
+    public var proxyShareLink: String?
 
     public init(providerBundleIdentifier: String) {
         self.providerBundleIdentifier = providerBundleIdentifier
@@ -21,6 +23,9 @@ public final class CellUseTunnelController {
     /// The timeout covers tunnel startup, not time spent in the system consent dialog.
     public func connect(configuration: TunnelConfiguration = .standard,
                         displayName: String = "cell-use local connection") async throws {
+        let selectedLink = proxyShareLink
+        let requested = try TunnelConfiguration(interfaceAddress: configuration.interfaceAddress,
+            deviceAddress: configuration.deviceAddress, proxyEnabled: selectedLink != nil)
         guard !busy else { throw TunnelError.operationInProgress }
         guard !providerBundleIdentifier.isEmpty else { throw TunnelError.invalidConfiguration }
         busy = true
@@ -50,7 +55,7 @@ public final class CellUseTunnelController {
         }
         let state = manager.connection.status
         if state == .connected || state == .connecting || state == .reasserting {
-            guard existingConfiguration == configuration else { throw TunnelError.configurationInUse }
+            guard existingConfiguration == requested else { throw TunnelError.configurationInUse }
             try await waitUntilConnected(manager)
             return
         }
@@ -59,7 +64,7 @@ public final class CellUseTunnelController {
         let tunnel = NETunnelProviderProtocol()
         tunnel.providerBundleIdentifier = providerBundleIdentifier
         tunnel.serverAddress = configuration.deviceAddress
-        tunnel.providerConfiguration = configuration.providerValues
+        tunnel.providerConfiguration = requested.providerValues
         tunnel.disconnectOnSleep = false
         manager.protocolConfiguration = tunnel
         manager.localizedDescription = displayName
@@ -70,7 +75,12 @@ public final class CellUseTunnelController {
         // Reload the saved configuration before requesting its connection.
         try await manager.loadFromPreferences()
         try checkCancellation()
-        try manager.connection.startVPNTunnel()
+        if let link = selectedLink {
+            guard let session = manager.connection as? NETunnelProviderSession else { throw TunnelError.invalidConfiguration }
+            try session.startTunnel(options: ["skydiveProxyLink": link as NSString])
+        } else {
+            try manager.connection.startVPNTunnel()
+        }
         do {
             try await waitUntilConnected(manager)
         } catch {
