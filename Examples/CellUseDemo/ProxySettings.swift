@@ -114,7 +114,7 @@ struct ProxySettings: View {
                     Text("Local phone control only")
                 }
             }
-            Section("Import nodes") {
+            Section {
                 TextEditor(text: $input)
                     .frame(minHeight: 100)
                     .autocorrectionDisabled()
@@ -125,6 +125,8 @@ struct ProxySettings: View {
                 }.disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
                 if busy { ProgressView() }
                 if !status.isEmpty { Text(status).font(.footnote) }
+            } header: {
+                Text("Import nodes")
             } footer: {
                 Text("Paste an HTTPS subscription URL, a share link, or a Base64 list. Clash YAML and legacy VMess QR links are not supported. Import before starting the VPN.")
             }

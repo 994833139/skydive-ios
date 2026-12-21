@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version=v26.11.9
 work=.build/xray
-mkdir -p "$work/Licenses"
+mkdir -p "$work/XrayLicenses"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 url="https://github.com/XTLS/libXray/releases/download/$version/libxray-apple-cgo.zip"
@@ -18,7 +18,7 @@ cp -R "$framework" "$work/LibXray.xcframework"
 test -f "$work/LibXray.xcframework/Info.plist"
 for name in libXray Xray-core; do
   curl --fail --silent --show-error --location --proto '=https' \
-    "https://raw.githubusercontent.com/XTLS/$name/$version/LICENSE" -o "$work/Licenses/$name.txt"
+    "https://raw.githubusercontent.com/XTLS/$name/$version/LICENSE" -o "$work/XrayLicenses/$name.txt"
 done
 printf 'Official upstream release: https://github.com/XTLS/libXray/releases/tag/%s\nCore source: https://github.com/XTLS/Xray-core/tree/%s\nSHA256: %s\n' \
-  "$version" "$version" "$digest" > "$work/Licenses/Xray-source.txt"
+  "$version" "$version" "$digest" > "$work/XrayLicenses/Xray-source.txt"

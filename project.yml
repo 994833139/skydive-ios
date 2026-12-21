@@ -99,7 +99,7 @@ targets:
       - path: Examples/CellUseDemo
       - path: Examples/SharedBrand
       - path: Runtime/Sources/PhoneProbeRouting
-      - path: .build/xray/Licenses
+      - path: .build/xray/XrayLicenses
         buildPhase: resources
         type: folder
       - path: THIRD_PARTY_NOTICES.md
