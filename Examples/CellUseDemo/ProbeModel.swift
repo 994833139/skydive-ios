@@ -17,8 +17,13 @@ import Vision
 @MainActor @Observable
 final class ProbeModel {
     @ObservationIgnored let localConnection: CellUseTunnelController = {
+        // Use the embedded extension's real identifier after third-party re-signing.
+        // The host identifier plus .tunnel is not always preserved by signing tools.
+        let embedded = Bundle.main.builtInPlugInsURL.flatMap {
+            Bundle(url: $0.appendingPathComponent("GlideTunnel.appex"))?.bundleIdentifier
+        }
         let controller = CellUseTunnelController(
-            providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel")
+            providerBundleIdentifier: embedded ?? (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel")
         controller.proxyShareLink = ProxySelection.read()
         return controller
     }()
