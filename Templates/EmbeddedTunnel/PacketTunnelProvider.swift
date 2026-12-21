@@ -1,6 +1,6 @@
 import CellUseTunnel
 import Foundation
-#if canImport(LibXray)
+#if EMBEDDED_XRAY
 import LibXray
 import Darwin
 

@@ -16,6 +16,27 @@ test -n "$framework"
 rm -rf "$work/LibXray.xcframework"
 cp -R "$framework" "$work/LibXray.xcframework"
 test -f "$work/LibXray.xcframework/Info.plist"
+# Xcode flattens static XCFramework headers into Products/include. DeviceHub
+# already uses that directory; link the verified iOS library directly instead.
+python3 - "$work" <<'PY'
+import pathlib, plistlib, shutil, sys
+root = pathlib.Path(sys.argv[1])
+framework = root / "LibXray.xcframework"
+with (framework / "Info.plist").open("rb") as f:
+    info = plistlib.load(f)
+matches = [x for x in info["AvailableLibraries"] if x["SupportedPlatform"] == "ios"
+           and not x.get("SupportedPlatformVariant") and "arm64" in x["SupportedArchitectures"]]
+assert len(matches) == 1, "No unique iOS arm64 libXray slice"
+item = matches[0]
+slice_dir = framework / item["LibraryIdentifier"]
+device = root / "device"
+if device.exists():
+    shutil.rmtree(device)
+device.mkdir()
+shutil.copy2(slice_dir / item["LibraryPath"], device / "libXray.a")
+shutil.copytree(slice_dir / item["HeadersPath"], device / "include")
+assert (device / "include" / "module.modulemap").is_file()
+PY
 for name in libXray Xray-core; do
   curl --fail --silent --show-error --location --proto '=https' \
     "https://raw.githubusercontent.com/XTLS/$name/$version/LICENSE" -o "$work/XrayLicenses/$name.txt"

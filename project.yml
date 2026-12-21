@@ -60,13 +60,14 @@ targets:
     dependencies:
       - package: CellUse
         product: CellUseTunnel
-      - framework: .build/xray/LibXray.xcframework
-        embed: false
       - sdk: libresolv.tbd
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
     settings:
       base:
+        SWIFT_INCLUDE_PATHS: '$(inherited) $(SRCROOT)/.build/xray/device/include'
+        OTHER_LDFLAGS: '$(inherited) $(SRCROOT)/.build/xray/device/libXray.a'
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) EMBEDDED_XRAY'
         INFOPLIST_FILE: Templates/EmbeddedTunnel/Info.plist
         CODE_SIGN_ENTITLEMENTS: Templates/EmbeddedTunnel/Tunnel.entitlements
         PRODUCT_BUNDLE_IDENTIFIER: $(PROBE_BUNDLE_ID).tunnel
