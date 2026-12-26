@@ -32,13 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -version
-          command -v xcodegen || brew install xcodegen
-          command -v rg || brew install ripgrep
-          command -v rustup || brew install rustup
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          if ! command -v rustup >/dev/null; then
-            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
-          fi
+          bash Compatibility/tools.sh
       - name: Test adaptive streaming and build external VPN IPA
         run: |
           set -euo pipefail
