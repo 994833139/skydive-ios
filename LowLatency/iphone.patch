@@ -1,0 +1,472 @@
+--- a/Examples/CellUseDemo/AudioHealth.swift
++++ b/Examples/CellUseDemo/AudioHealth.swift
+@@ -1,3 +1,4 @@
++// Modified for the SkyPhone external-route low-latency build.
+ // Modified by the SkyPhone CN project for the public 113 release.
+ // Modified for the personal SkyPhone bilingual and shared-VPN edition. See Docs/SkyPhone-ZH.md.
+ import Foundation
+@@ -15,6 +16,8 @@
+     var receivedBytes: UInt64?
+     var roundTripMs: Int?
+     var sawTransport = false
++    var availableBps: Int?
++    var videoDelaySeconds: Double?
+ 
+     // The caller resolves the transport's selectedCandidatePairId in this
+     // report only. A nominated pair alone need not be the one in use.
+@@ -25,14 +28,19 @@
+             // dictionary iteration order cannot tell us which one to follow.
+             receivedBytes = nil
+             roundTripMs = nil
++            availableBps = nil
+             guard !sawTransport else { return }
+             sawTransport = true
+             if let bytes = values["bytesReceived"] as? NSNumber {
+                 receivedBytes = UInt64(exactly: bytes)
+             }
+             guard let pairID = values["selectedCandidatePairId"] as? String, !pairID.isEmpty,
+-                  let selectedPair, selectedPair["state"] as? String == "succeeded",
+-                  let rtt = selectedPair["currentRoundTripTime"] as? NSNumber else { return }
++                  let selectedPair, selectedPair["state"] as? String == "succeeded" else { return }
++            if let value = (selectedPair["availableOutgoingBitrate"] as? NSNumber)?.doubleValue,
++               value.isFinite, value > 0 {
++                availableBps = Int(exactly: value.rounded())
++            }
++            guard let rtt = selectedPair["currentRoundTripTime"] as? NSNumber else { return }
+             let seconds = rtt.doubleValue
+             guard seconds.isFinite, seconds >= 0 else { return }
+             roundTripMs = Int(exactly: (seconds * 1000).rounded())
+@@ -42,7 +50,12 @@
+         if type == "outbound-rtp" {
+             let packets = (values["packetsSent"] as? NSNumber).flatMap { UInt64(exactly: $0) } ?? 0
+             if kind == "audio" { audioPackets = Self.add(audioPackets, packets) }
+-            if kind == "video" { reportsVideo = true; videoPackets = Self.add(videoPackets, packets) }
++            if kind == "video" {
++                // Discard ambiguous cumulative delays (e.g. separate RTX streams).
++                videoDelaySeconds = reportsVideo ? nil : (values["totalPacketSendDelay"] as? NSNumber)?.doubleValue
++                reportsVideo = true
++                videoPackets = Self.add(videoPackets, packets)
++            }
+         } else if type == "media-source" && kind == "audio" {
+             sampledSeconds = (values["totalSamplesDuration"] as? NSNumber)?.doubleValue
+             energy = (values["totalAudioEnergy"] as? NSNumber)?.doubleValue
+--- a/Examples/CellUseDemo/SkydiveRenderer.swift
++++ b/Examples/CellUseDemo/SkydiveRenderer.swift
+@@ -1,3 +1,4 @@
++// Modified for the SkyPhone external-route low-latency build.
+ // Modified by the SkyPhone CN project for the public 113 release.
+ // Modified for the personal SkyPhone edition. Screen comparisons stop at equivalent decision limits.
+ import CoreGraphics
+@@ -10,10 +11,12 @@
+     private var lastAttempt = Date.distantPast
+     private var unchanged = 0
+ 
+-    mutating func shouldRender(_ stamp: Date, urgent: Bool, voiceActive: Bool = false, highLatency: Bool = false) -> Bool {
++    mutating func shouldRender(_ stamp: Date, urgent: Bool, voiceActive: Bool = false,
++                               highLatency: Bool = false, adaptiveInterval: TimeInterval? = nil) -> Bool {
+         // Recheck the page promptly when voice breaks an idle spell. If RTT is
+         // elevated, reserve bandwidth for speech by spacing nonessential video.
+-        let interval = voiceActive ? (highLatency ? 0.25 : 0.09) : (unchanged >= 3 ? 0.32 : 0.125)
++        let original = voiceActive ? (highLatency ? 0.25 : 0.09) : (unchanged >= 3 ? 0.32 : 0.125)
++        let interval = !voiceActive && unchanged >= 3 ? 0.32 : (adaptiveInterval ?? original)
+         guard stamp > lastAttempt, urgent || stamp.timeIntervalSince(lastAttempt) >= interval else { return false }
+         lastAttempt = stamp
+         return true
+--- a/Examples/CellUseDemo/GlideLive.swift
++++ b/Examples/CellUseDemo/GlideLive.swift
+@@ -1,3 +1,4 @@
++// Modified for the SkyPhone external-route low-latency build.
+ // Modified by the SkyPhone CN project for the public 113 release.
+ // Modified for the personal SkyPhone bilingual and shared-VPN edition. See Docs/SkyPhone-ZH.md.
+ import AVFoundation
+@@ -514,6 +515,23 @@
+     private(set) var quietInput = false
+     private(set) var transportState = TransportHealth.State.normal
+     @ObservationIgnored private var highLatency = false
++    @ObservationIgnored private var adaptive = false
++    @ObservationIgnored private var streamLink = AdaptiveLink()
++    @ObservationIgnored private var screenSender: RTCRtpSender?
++    @ObservationIgnored private var appliedCeiling: Int?
++    @ObservationIgnored private var burstPending = false
++
++    // Only update the video sender. Leave audio, ordered commands and geometry intact.
++    private func updateScreenBudget() {
++        guard adaptive, let sender = screenSender else { return }
++        let bps = streamLink.level.bitrate
++        guard appliedCeiling != bps else { return }
++        let configuration = sender.parameters
++        guard configuration.encodings.count == 1, let video = configuration.encodings.first else { return }
++        video.maxBitrateBps = NSNumber(value:bps)
++        sender.parameters = configuration
++        appliedCeiling = bps
++    }
+     @ObservationIgnored private var recentSpeechUntil = 0.0
+     @ObservationIgnored private var voiceMeter = VoiceMeter()
+     var transportWarning: String? {
+@@ -620,6 +638,9 @@
+             audioFailed()
+             return
+         }
++        streamLink = AdaptiveLink()
++        burstPending = false
++        updateScreenBudget()
+         startVoiceHelpers()
+         diagnostics.sharing(true)
+         acceptingNotesSince = ProcessInfo.processInfo.systemUptime
+@@ -680,6 +701,9 @@
+                     activity.setLinkWarning(nextState != .normal)
+                 }
+                 let now = ProcessInfo.processInfo.systemUptime
++                streamLink.observe(counters, now:now)
++                updateScreenBudget()
++                diagnostics.linkSample(queueMs:streamLink.queueMs, ceiling:appliedCeiling)
+                 let broken = reconnectPolicy.broken(nextState,now:now,
+                     heardVoice:recentSpeechUntil > 0 && now - recentSpeechUntil <= 7,
+                     lastReply:lastServerReplyAt)
+@@ -903,6 +927,8 @@
+         run?.cancel(); pump?.cancel(); run = nil; pump = nil
+         events?.finish(); events = nil
+         channel?.delegate = nil; channel?.close(); channel = nil
++        screenSender = nil
++        appliedCeiling = nil
+         peer?.close(); peer = nil; device = nil
+         callFactory = nil
+         capture = nil
+@@ -938,7 +964,9 @@
+         inputRevision = model.inputRevision
+         let id = generation
+         feedback = NavigationFeedback()
++        adaptive = UserDefaults.standard.object(forKey:"skyphone.lowLatency.v1") as? Bool ?? true
+         diagnostics.start(at:origin,tappedAt:tappedAt)
++        diagnostics.profile(adaptive:adaptive, ultra:UserDefaults.standard.bool(forKey:"skyphone.ultrafast.v1"))
+         usageAccount = account
+         diagnostics.measureStart(meter)
+         let trace = SessionConnection()
+@@ -1070,6 +1098,7 @@
+         let parameters = screen.sender.parameters
+         parameters.degradationPreference = NSNumber(value:RTCDegradationPreference.maintainResolution.rawValue)
+         screen.sender.parameters = parameters
++        screenSender = screen.sender
+         if recovering && !canRestore(model,account) {
+             stop("Connection interrupted. Tap Start session again and keep SkyPhone open.",.setupInterrupted)
+             return
+@@ -1095,7 +1124,12 @@
+                 if let self, self.streaming, let capture = self.capture {
+                     let levels = self.voiceMeter.sample(capture.waveformSnapshot)
+                     if levels.filter({ $0 >= 3 }).count >= 2 {
+-                        self.recentSpeechUntil = ProcessInfo.processInfo.systemUptime + 1.2
++                        let now = ProcessInfo.processInfo.systemUptime
++                        if now >= self.recentSpeechUntil {
++                            self.burstPending = self.adaptive
++                            self.diagnostics.detectedSound(at:now)
++                        }
++                        self.recentSpeechUntil = now + 1.2
+                     }
+                 }
+                 signal.yield(Void())
+@@ -1180,7 +1214,13 @@
+                     guard !localBusy, !actionInFlight, feedback.canSample(previous:prior,frame:stamp) else { continue }
+                     let urgent = feedback.pending != nil || touching || frameTime <= max(lastAction,shareAfter)
+                     let speech = ProcessInfo.processInfo.systemUptime < recentSpeechUntil
+-                    guard pacing.shouldRender(stamp,urgent:urgent,voiceActive:speech,highLatency:highLatency) else { continue }
++                    let gap = adaptive ? streamLink.level.interval(speaking:speech, idle:false) : nil
++                    // One fast *comparison* when speech starts. Even this frame must pass
++                    // freshness, duplicate detection and post-action confirmation below.
++                    let onset = burstPending && speech && streamLink.level != .constrained
++                    guard pacing.shouldRender(stamp,urgent:urgent || onset,voiceActive:speech,
++                                              highLatency:highLatency,adaptiveInterval:gap) else { continue }
++                    burstPending = false
+                     let started = ProcessInfo.processInfo.systemUptime
+                     let before = transition
+                     // Always submit the first new frame after input, during a drag,
+--- a/Examples/CellUseDemo/GlideDiagnostics.swift
++++ b/Examples/CellUseDemo/GlideDiagnostics.swift
+@@ -1,3 +1,4 @@
++// Modified for the SkyPhone external-route low-latency build.
+ // Modified by the SkyPhone CN project for the public 113 release.
+ import Foundation
+ 
+@@ -107,6 +108,11 @@
+     var transportWarnings: Int?
+     var transportWarningAtLastSample: Bool?
+     var lastRoundTripMs: Int?
++    var lowLatency: Bool?
++    var ultraRequested: Bool?
++    var videoCeilingKbps: Int?
++    var peakVideoQueueMs: Int?
++    var soundToCommandMs: Int?
+     var durationMs = 0, sharingMs = 0, frames = 0, maxFrameAgeMs = 0
+     var connectionMs: Int?
+     var phoneSetupMs: Int?
+@@ -172,6 +178,7 @@
+     }
+     private var origin = 0.0, lastWrite = 0.0
+     private var sharingSince: Int?
++    private var detectedAt: Double?
+     private var stalled = false
+     private var elapsed: Int { Int((ProcessInfo.processInfo.systemUptime-origin)*1000) }
+ 
+@@ -240,6 +247,18 @@
+         lastWrite = ProcessInfo.processInfo.systemUptime
+         persistSync(report)
+     }
++    func profile(adaptive: Bool, ultra: Bool) {
++        report.lowLatency = adaptive
++        report.ultraRequested = ultra
++        detectedAt = nil
++    }
++    func linkSample(queueMs: Int?, ceiling: Int?) {
++        if let queueMs { report.peakVideoQueueMs = max(report.peakVideoQueueMs ?? 0, queueMs) }
++        report.videoCeilingKbps = ceiling.map { $0 / 1000 }
++    }
++    func detectedSound(at time: Double) {
++        if report.accepted == 0 && detectedAt == nil && time.isFinite { detectedAt = time }
++    }
+     func connected() { report.connectionMs = elapsed }
+     func firstSound() {
+         if report.firstSoundMs == nil, let setup = report.phoneSetupMs {
+@@ -248,6 +267,7 @@
+     }
+     func interruption() { report.interruptions += 1; save() }
+     func sharing(_ on: Bool) {
++        detectedAt = nil
+         if on { sharingSince = elapsed }
+         else if let start = sharingSince {
+             report.sharingMs += elapsed-start
+@@ -336,6 +356,12 @@
+         }
+         switch result {
+         case .accepted:
++            // Use arrival time of the first accepted remote input, before rendering
++            // or device confirmation. Do not include idle time before first speech.
++            if report.accepted == 0, let detectedAt, let arrival, arrival >= detectedAt,
++               arrival - detectedAt <= 60 {
++                report.soundToCommandMs = Int(((arrival - detectedAt) * 1000).rounded())
++            }
+             report.accepted += 1
+             if report.performance?.firstInputMs == nil { report.performance?.firstInputMs = at }
+             report.performance?.lastInputMs = end
+--- a/Examples/CellUseDemo/GlideHome.swift
++++ b/Examples/CellUseDemo/GlideHome.swift
+@@ -1,3 +1,4 @@
++// Modified for the SkyPhone external-route low-latency build.
+ // Modified by the SkyPhone CN project for the public 113 release.
+ // Modified for the personal SkyPhone bilingual and shared-VPN edition. See Docs/SkyPhone-ZH.md.
+ import SwiftUI
+@@ -1270,7 +1271,7 @@
+                         .buttonStyle(.borderless)
+                         .accessibilityLabel(skyText("Open public GitHub issues", "打开 GitHub 公开反馈页面"))
+                         Text(skyText("Version \(version) · Build \(build)", "版本 \(version) · 构建号 \(build)"))
+-                        Text(skyText("Unofficial build · Language & shared VPN", "非官方版本 · 中英双语与单 VPN"))
++                        Text(skyText("Unofficial build · Language & shared VPN", "非官方版本 · 低延迟传屏与单 VPN"))
+                     }
+                     .font(.footnote)
+                     .foregroundStyle(.secondary)
+@@ -1519,6 +1520,19 @@
+         if let count = run.transportWarnings {
+             LabeledContent(skyText("Live link warnings", "实时连接异常次数"), value:String(count))
+         }
++        if let lowLatency = run.lowLatency {
++            LabeledContent(skyText("Video policy", "传屏策略"), value:lowLatency ? skyText("Adaptive", "低延迟") : skyText("Original", "原版"))
++            LabeledContent(skyText("Requested speed", "请求档位"), value:run.ultraRequested == true ? "sd-ultrafast" : skyText("Default", "默认"))
++        }
++        if let ms = run.soundToCommandMs {
++            LabeledContent(skyText("Sound to first accepted command", "首段声音至有效指令"), value:"\(ms) ms")
++        }
++        if let ms = run.peakVideoQueueMs {
++            LabeledContent(skyText("Peak video send delay", "视频排队峰值（按采样）"), value:"\(ms) ms")
++        }
++        if let rate = run.videoCeilingKbps {
++            LabeledContent(skyText("Last requested video limit", "最近传屏限速"), value:"\(rate) kbps")
++        }
+         if let ms = run.lastRoundTripMs {
+             LabeledContent(skyText("Last network round trip", "最近网络往返延迟"), value:"\(ms) ms")
+         }
+--- a/Examples/CellUseDemo/SkyNetworkView.swift
++++ b/Examples/CellUseDemo/SkyNetworkView.swift
+@@ -1,3 +1,4 @@
++// Modified for the SkyPhone external-route low-latency build.
+ // Local modification: a user-initiated device check, plus a separate,
+ // credential-free HTTPS check. Neither check starts screen or audio capture.
+ import SwiftUI
+@@ -53,6 +54,9 @@
+     let model: ProbeModel
+     let live: GlideLive
+     @Environment(\.scenePhase) private var phase
++    @AppStorage("skyphone.lowLatency.v1") private var adaptive = true
++    @AppStorage("skyphone.ultrafast.v1") private var ultrafast = false
++    @State private var confirmUltra = false
+     @AppStorage("skyphone.autoRecover.v1") private var autoRecover = false
+     @State private var route: SkyProbeState = .waiting
+     @State private var website: SkyProbeState = .waiting
+@@ -96,6 +100,28 @@
+                 .listRowBackground(SkyReadingSurface())
+             }
+             Section {
++                Toggle(isOn:$adaptive) {
++                    Label(skyText("Low-latency video", "低延迟传屏"), systemImage:"speedometer")
++                }.disabled(live.active)
++                Toggle(isOn:Binding(get:{ ultrafast },set:{ value in
++                    if value { confirmUltra = true } else { ultrafast = false }
++                })) {
++                    Label(skyText("Ultra-fast model", "极速模型"), systemImage:"bolt")
++                }.disabled(live.active)
++                .alert(skyText("Request sd-ultrafast?", "请求 sd-ultrafast？"),isPresented:$confirmUltra) {
++                    Button(skyText("Cancel", "取消"),role:.cancel) {}
++                    Button(skyText("Enable", "确认开启")) { if !live.active { ultrafast = true } }
++                } message: {
++                    Text(skyText("This applies to future sessions until disabled. It can use up to 10× the quota. Availability varies by account.",
++                                 "开启后持续用于后续会话，最多可能消耗 10 倍额度。是否可用取决于账号权限。"))
++                }
++            } header: {
++                Text(skyText("Responsiveness", "响应速度"))
++            } footer: {
++                Text(skyText("Adapts video to network delay and available bandwidth. Turn off for original pacing. If the service rejects the optional model, disable it and reconnect.",
++                             "按网络延迟和可用带宽调整画面，拥堵时优先保障语音。关闭传屏优化可对比原版。如果服务拒绝极速模型，请关闭该选项后重连。"))
++            }.listRowBackground(SkyReadingSurface())
++            Section {
+                 Toggle(isOn:$autoRecover) {
+                     Label(skyText("Reconnect automatically", "断线后自动重连"),systemImage:"arrow.triangle.2.circlepath")
+                 }
+--- a/Examples/CellUseDemo/GlideAccount.swift
++++ b/Examples/CellUseDemo/GlideAccount.swift
+@@ -1,3 +1,4 @@
++// Modified for the SkyPhone external-route low-latency build.
+ // Modified by the SkyPhone CN project for the public 113 release.
+ import Foundation
+ import Security
+@@ -377,7 +378,7 @@
+         After verifying the drop, use Home to finish editing if needed.
+         Verify the final placement, and never move another icon to make room.
+         """
+-        let sessionPayload: [String:Any] = ["type":"skydive","computer":computer,"context":"""
++        var sessionPayload: [String:Any] = ["type":"skydive","computer":computer,"context":"""
+         The iPhone screen starts at \(width)x\(height) pixels. Its size and orientation can change when the phone is rotated, opened, or closed. Base each action on the latest image. Wait for the user's spoken instruction.
+         You start inside SkyPhone on its listening screen. Do nothing until the user speaks. Never tap SkyPhone controls.
+         \(SkyReplyLanguage.instruction(chinese:replyInChinese))
+@@ -433,6 +434,11 @@
+         An app change, silence or task completion means wait for the next instruction, never hang up.
+         Stop actions on sensitive screens or if unsure. Only use hangup if explicitly asked to end the session.
+         """]
++        // Same optional session.model field as qybaihe/skyphone. Do not opt in
++        // by default or silently resubmit requests on entitlement failures.
++        if UserDefaults.standard.bool(forKey:"skyphone.ultrafast.v1") {
++            sessionPayload["model"] = "sd-ultrafast"
++        }
+         let body: [String:Any] = ["session":sessionPayload,"transport":["type":"webrtc","dcid":0,"sdp":sdp]]
+         request.httpBody = try JSONSerialization.data(withJSONObject:body)
+         trace.stage = .realtimeRequest
+--- a/Config/Info.plist
++++ b/Config/Info.plist
+@@ -5,7 +5,7 @@
+   <!-- Standard encryption, no France distribution. Revisit when either changes. -->
+   <key>ITSAppUsesNonExemptEncryption</key><false/>
+   <key>CFBundleDevelopmentRegion</key><string>en</string>
+-  <key>CFBundleDisplayName</key><string>SkyPhone CN</string>
++  <key>CFBundleDisplayName</key><string>SkyPhone LL</string>
+   <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+   <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+   <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+@@ -14,9 +14,9 @@
+   <key>CFBundleURLTypes</key>
+   <array><dict>
+     <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).reply</string>
+-    <key>CFBundleURLSchemes</key><array><string>skyphone-cn</string></array>
++    <key>CFBundleURLSchemes</key><array><string>skyphone-ll</string></array>
+   </dict></array>
+-  <key>CFBundleVersion</key><string>113</string>
++  <key>CFBundleVersion</key><string>113.1</string>
+   <key>SkyPhoneFeedbackEnabled</key><string>$(SKYPHONE_FEEDBACK_ENABLED)</string>
+   <key>SkyPhoneFeedbackHost</key><string>$(SKYPHONE_FEEDBACK_HOST)</string>
+   <key>SkyPhoneReviewCode</key><string>$(SKYPHONE_REVIEW_CODE)</string>
+--- a/Config/Activity.plist
++++ b/Config/Activity.plist
+@@ -7,9 +7,9 @@
+   <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+   <key>CFBundlePackageType</key><string>XPC!</string>
+   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+-  <key>CFBundleDisplayName</key><string>SkyPhone CN</string>
++  <key>CFBundleDisplayName</key><string>SkyPhone LL</string>
+   <key>CFBundleShortVersionString</key><string>0.32.0</string>
+-  <key>CFBundleVersion</key><string>113</string>
++  <key>CFBundleVersion</key><string>113.1</string>
+   <key>NSExtension</key><dict>
+     <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
+   </dict>
+--- a/Config/Keyboard.plist
++++ b/Config/Keyboard.plist
+@@ -8,7 +8,7 @@
+   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+   <key>CFBundleDisplayName</key><string>SkyPhone 中文输入</string>
+   <key>CFBundleShortVersionString</key><string>0.32.0</string>
+-  <key>CFBundleVersion</key><string>113</string>
++  <key>CFBundleVersion</key><string>113.1</string>
+   <key>NSExtension</key><dict>
+     <key>NSExtensionPointIdentifier</key><string>com.apple.keyboard-service</string>
+     <key>NSExtensionPrincipalClass</key><string>$(PRODUCT_MODULE_NAME).KeyboardViewController</string>
+--- a/Config/Project.xcconfig
++++ b/Config/Project.xcconfig
+@@ -1,6 +1,6 @@
+ // Modified by the SkyPhone CN project for the public 113 release.
+ // For a signed installation, override the sample ID and team in Local.xcconfig.
+-PROBE_BUNDLE_ID = org.example.skyphone.cn
++PROBE_BUNDLE_ID = org.example.skyphone.ll
+ PROBE_TEAM =
+ SKYPHONE_MIXPANEL_TOKEN =
+ SKYPHONE_MIXPANEL_REGION = US
+--- a/Config/Local.xcconfig.example
++++ b/Config/Local.xcconfig.example
+@@ -1,6 +1,6 @@
+ // Modified by the SkyPhone CN project for the public 113 release.
+ // Copy to Local.xcconfig on the Mac. This file is gitignored.
+ // Replace the sample ID with your own unique identifier for signing.
+-PROBE_BUNDLE_ID = org.example.skyphone.cn
++PROBE_BUNDLE_ID = org.example.skyphone.ll
+ PROBE_TEAM =
+ SKYPHONE_REVIEW_CODE =
+--- a/Scripts/verify-release.py
++++ b/Scripts/verify-release.py
+@@ -12,7 +12,7 @@
+ 
+ root = Path(__file__).resolve().parents[1]
+ prefix = 'Payload/CellUseDemo.app/'
+-public_id = 'org.example.skyphone.cn'
++public_id = 'org.example.skyphone.ll'
+ 
+ 
+ def require(condition, message):
+@@ -36,7 +36,7 @@
+             'Unexpected background task identifiers')
+     links = info.get('CFBundleURLTypes', [])
+     require(len(links) == 1 and links[0].get('CFBundleURLName') == public_id + '.reply' and
+-            links[0].get('CFBundleURLSchemes') == ['skyphone-cn'], 'Unexpected reply URL scheme')
++            links[0].get('CFBundleURLSchemes') == ['skyphone-ll'], 'Unexpected reply URL scheme')
+     require(info.get('SkyPhoneFeedbackEnabled') == 'NO' and
+             not any(info.get(key) for key in ('SkyPhoneFeedbackHost', 'SkyPhoneReviewCode', 'SkyPhoneMixpanelToken')),
+             'Remove private feedback, review and analytics configuration before release')
+--- a/Examples/SharedBrand/SkydiveAttributes.swift
++++ b/Examples/SharedBrand/SkydiveAttributes.swift
+@@ -1,10 +1,11 @@
++// Modified for the SkyPhone external-route low-latency build.
+ // Modified by the SkyPhone CN project for the public 113 release.
+ // Modified for the personal SkyPhone bilingual and shared-VPN edition. See Docs/SkyPhone-ZH.md.
+ import ActivityKit
+ import Foundation
+ 
+ struct SkydiveAttributes: ActivityAttributes {
+-    static let replyURL = URL(string:"skyphone-cn://read-reply")!
++    static let replyURL = URL(string:"skyphone-ll://read-reply")!
+ 
+     struct ContentState: Codable, Hashable {
+         var phase: Phase = .ready
+--- a/Scripts/test-public-release.py
++++ b/Scripts/test-public-release.py
+@@ -31,7 +31,7 @@
+         for page in ('GlideHome.swift', 'PhoneSetup.swift'):
+             self.assertIn('SendFeedback.issuesURL', (swift / page).read_text(encoding='utf-8'))
+         link = (root / 'Examples/SharedBrand/SkydiveAttributes.swift').read_text(encoding='utf-8')
+-        self.assertIn('skyphone-cn://read-reply', link)
++        self.assertIn('skyphone-ll://read-reply', link)
+ 
+     def check(self, *, app_changes=None, keyboard_changes=None, signed=False):
+         data = BytesIO()
