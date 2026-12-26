@@ -7,12 +7,22 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: skyphone-compat-${{ github.ref }}
+  group: skyphone-compat-intel-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  portable:
+    if: github.ref == 'refs/heads/skyphone/ios27-low-latency'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run Swift checks without the iOS SDK
+        run: bash Compatibility/check.sh
   iphone:
     if: github.ref == 'refs/heads/skyphone/ios27-low-latency'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
