@@ -1,0 +1,61 @@
+name: SkyPhone · iOS 27 compatibility build
+on:
+  push:
+    branches: ['skyphone/ios27-low-latency']
+    paths: ['.github/workflows/skyphone-compat.yml', 'Compatibility/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: skyphone-compat-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  iphone:
+    if: github.ref == 'refs/heads/skyphone/ios27-low-latency'
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare device build tools
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          command -v rg || brew install ripgrep
+          command -v rustup || brew install rustup
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null; then
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Test adaptive streaming and build external VPN IPA
+        run: |
+          set -euo pipefail
+          # Separate SDK compatibility build. Keep iOS 27.0 deployment,
+          # dependency pins, Swift 6 checks and the IPA verifier unchanged.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('LowLatency/build.sh')
+          original = path.read_text()
+          anchor = 'python3 Scripts/prepare-external.py'
+          assert original.count(anchor) == 1
+          path.write_text(original.replace(anchor, 'python3 "$here/../Compatibility/sdk.py"\n' + anchor))
+          PY
+          if ! bash LowLatency/build.sh > "$RUNNER_TEMP/build.log" 2>&1; then
+            grep -E 'error:|fatal error|[Pp]recondition|failed|[Pp]assed' "$RUNNER_TEMP/build.log" | tail -80 | cut -c1-500 || true
+            tail -45 "$RUNNER_TEMP/build.log" | cut -c1-500
+            exit 1
+          fi
+          grep -E 'passed|Passed|Executed.*tests|BUILD SUCCEEDED|org.example.skyphone.ll |\.ipa: OK' "$RUNNER_TEMP/build.log" | tail -50 | cut -c1-500 || true
+          tail -8 "$RUNNER_TEMP/build.log" | cut -c1-500
+      - name: Upload verified unsigned device package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: SkyPhone-LowLatency-Compat
+          path: |
+            .build/SkyPhone-LowLatency-unsigned.ipa
+            .build/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
