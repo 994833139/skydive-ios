@@ -25,6 +25,14 @@ swiftc -swift-version 6 -parse-as-library "$app"/{AudioHealth,SkydiveRenderer,Ad
 "$tmp/adaptive"
 swiftc -swift-version 6 -parse-as-library "$app/AudioHealth.swift" Tests/TransportCheck.swift -o "$tmp/transport"
 "$tmp/transport"
+swiftc -swift-version 6 -parse-as-library "$app"/{WeChatUtterance,WeChatVision}.swift "$here/ComposerCheck.swift" -o "$tmp/composer"
+"$tmp/composer"
+swiftc -swift-version 6 -parse-as-library -D SKY_KEYBOARD_TEST Examples/KeyboardShared/KeyboardBridge.swift Examples/SharedBrand/SessionNote.swift Tests/KeyboardCheck.swift -o "$tmp/keyboard"
+"$tmp/keyboard"
+swiftc -swift-version 6 -parse-as-library "$app/WeChatUtterance.swift" Tests/UtteranceCheck.swift -o "$tmp/utterance"
+"$tmp/utterance"
+swiftc -swift-version 6 -parse-as-library "$app/WeChatVision.swift" Tests/WeChatVisionCheck.swift -o "$tmp/vision"
+"$tmp/vision"
 bash Scripts/test-audio.sh
 bash Scripts/test-diagnostics.sh
 bash Scripts/test-renderer.sh
