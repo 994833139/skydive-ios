@@ -1,0 +1,43 @@
+name: SkyPhone · iOS 27 low latency
+on:
+  push:
+    branches: ['skyphone/ios27-low-latency']
+    paths: ['LowLatency/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: skyphone-ios27-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  iphone:
+    if: github.ref == 'refs/heads/skyphone/ios27-low-latency'
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare device build tools
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          command -v rg || brew install ripgrep
+          command -v rustup || brew install rustup
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null; then
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Test adaptive streaming and build external VPN IPA
+        run: bash LowLatency/build.sh
+      - name: Upload verified unsigned device package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: SkyPhone-LowLatency
+          path: |
+            .build/SkyPhone-LowLatency-unsigned.ipa
+            .build/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
