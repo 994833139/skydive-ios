@@ -5,16 +5,17 @@
    <key>CFBundlePackageType</key><string>XPC!</string>
    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 -  <key>CFBundleDisplayName</key><string>SkyPhone CN</string>
-+  <key>CFBundleDisplayName</key><string>SkyPhone LL</string>
-   <key>CFBundleShortVersionString</key><string>0.32.0</string>
+-  <key>CFBundleShortVersionString</key><string>0.32.0</string>
 -  <key>CFBundleVersion</key><string>113</string>
-+  <key>CFBundleVersion</key><string>113.2</string>
++  <key>CFBundleDisplayName</key><string>SkyPhone LL</string>
++  <key>CFBundleShortVersionString</key><string>0.32.1</string>
++  <key>CFBundleVersion</key><string>113.3</string>
    <key>NSExtension</key><dict>
      <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
    </dict>
 --- a/Config/Info.plist
 +++ b/Config/Info.plist
-@@ -5,7 +5,7 @@
+@@ -5,18 +5,18 @@
    <!-- Standard encryption, no France distribution. Revisit when either changes. -->
    <key>ITSAppUsesNonExemptEncryption</key><false/>
    <key>CFBundleDevelopmentRegion</key><string>en</string>
@@ -23,7 +24,9 @@
    <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
    <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
    <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
-@@ -14,9 +14,9 @@
+   <key>CFBundlePackageType</key><string>APPL</string>
+-  <key>CFBundleShortVersionString</key><string>0.32.0</string>
++  <key>CFBundleShortVersionString</key><string>0.32.1</string>
    <key>CFBundleURLTypes</key>
    <array><dict>
      <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).reply</string>
@@ -31,18 +34,20 @@
 +    <key>CFBundleURLSchemes</key><array><string>skyphone-ll</string></array>
    </dict></array>
 -  <key>CFBundleVersion</key><string>113</string>
-+  <key>CFBundleVersion</key><string>113.2</string>
++  <key>CFBundleVersion</key><string>113.3</string>
    <key>SkyPhoneFeedbackEnabled</key><string>$(SKYPHONE_FEEDBACK_ENABLED)</string>
    <key>SkyPhoneFeedbackHost</key><string>$(SKYPHONE_FEEDBACK_HOST)</string>
    <key>SkyPhoneReviewCode</key><string>$(SKYPHONE_REVIEW_CODE)</string>
 --- a/Config/Keyboard.plist
 +++ b/Config/Keyboard.plist
-@@ -8,7 +8,7 @@
+@@ -7,8 +7,8 @@
+   <key>CFBundlePackageType</key><string>XPC!</string>
    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
    <key>CFBundleDisplayName</key><string>SkyPhone 中文输入</string>
-   <key>CFBundleShortVersionString</key><string>0.32.0</string>
+-  <key>CFBundleShortVersionString</key><string>0.32.0</string>
 -  <key>CFBundleVersion</key><string>113</string>
-+  <key>CFBundleVersion</key><string>113.2</string>
++  <key>CFBundleShortVersionString</key><string>0.32.1</string>
++  <key>CFBundleVersion</key><string>113.3</string>
    <key>NSExtension</key><dict>
      <key>NSExtensionPointIdentifier</key><string>com.apple.keyboard-service</string>
      <key>NSExtensionPrincipalClass</key><string>$(PRODUCT_MODULE_NAME).KeyboardViewController</string>
@@ -1190,13 +1195,27 @@
      public let mode: Mode
 --- a/Runtime/Sources/PhoneProbeRouting/RoutedNativeClient.swift
 +++ b/Runtime/Sources/PhoneProbeRouting/RoutedNativeClient.swift
-@@ -18,19 +18,24 @@
+@@ -18,19 +18,54 @@
          var events: [Event] = []
      }
      // Kept in memory only. Do not include device identifiers in exported diagnostics.
 -    private var checks: [String: (Int, String)] = [:]
 -    func verification(for id: String) -> (Int, String)? { checks[id] }
-+    private var checks: [String: (sequence: Int, outcome: String, port: UInt16)] = [:]
++    private var checks: [String: (sequence: Int, outcome: String, port: UInt16, reason: String?)] = [:]
++    private var generation: UUID?
++
++    // A retiring Bonjour browser can still finish a native operation. Its
++    // result must never supersede a new attempt for the same device.
++    func beginDiscovery() -> UUID {
++        let next = UUID()
++        generation = next
++        checks.removeAll()
++        return next
++    }
++
++    func diagnostic(for id: String) -> (port: UInt16, reason: String?)? {
++        checks[id].map { ($0.port, $0.reason) }
++    }
 +    func verification(for id: String) -> (Int, String)? {
 +        checks[id].map { ($0.sequence, $0.outcome) }
 +    }
@@ -1209,30 +1228,57 @@
      func path(_ path: VPNRouteStatus) { value.path = path }
 -    func record(_ operation: String, _ outcome: String, failure: NativeSessionFailure? = nil, target: String? = nil) {
 +    func record(_ operation: String, _ outcome: String, failure: NativeSessionFailure? = nil,
-+                target: (id: String, port: UInt16)? = nil) {
++                target: (id: String, port: UInt16)? = nil, generation: UUID? = nil) {
++        guard target == nil || generation == self.generation else { return }
          sequence += 1
          if let target {
-             let rejected = failure?.stage == "pair_verify_m2_authentication" ||
-                 failure?.stage == "pair_verify_peer_rejection"
+-            let rejected = failure?.stage == "pair_verify_m2_authentication" ||
+-                failure?.stage == "pair_verify_peer_rejection"
 -            checks[target] = (sequence, rejected ? "rejected" : outcome)
-+            checks[target.id] = (sequence, rejected ? "rejected" : outcome, target.port)
++            let verdict: String
++            if let failure {
++                switch failure.stage {
++                case "pair_verify_m2_authentication", "pair_verify_peer_rejection":
++                    verdict = "rejected"
++                case "pair_verify_timeout", "pair_verify_transport":
++                    verdict = failure.retryable ? "temporary" : "failed"
++                case "pair_verify" where failure.code == "remote_pairing_connect_failed" && failure.retryable:
++                    verdict = "temporary"
++                default:
++                    verdict = "failed"
++                }
++            } else {
++                verdict = outcome
++            }
++            // NativeSessionFailure restricts both fields to fixed enum names.
++            let reason = failure.map { $0.stage + " / " + $0.code }
++            checks[target.id] = (sequence, verdict, target.port, reason)
          }
          if operation == "verify", outcome == "started" { value.verificationAttempts += 1 }
          if operation == "verify", outcome == "succeeded" { value.verificationSuccesses += 1 }
-@@ -82,12 +87,13 @@
+@@ -59,7 +94,7 @@
+     }
+ 
+     public static func wrap(_ native: NativeSessionClient, route: ConnectionRoute,
+-        diagnostics: RouteDiagnostics,
++        diagnostics: RouteDiagnostics, generation: UUID? = nil,
+         check: @escaping @Sendable (ConnectionRoute) -> VPNRouteStatus = VPNRouteCheck.status
+     ) -> NativeSessionClient {
+         NativeSessionClient(capabilities: native.capabilities,
+@@ -82,12 +117,13 @@
              verifyRemotePairing: { (original) async throws(NativeSessionFailure) in
                  try await validateRoute(route, diagnostics: diagnostics, check: check)
                  let routed = try request(original, route: route)
 -                await diagnostics.record("verify", "started", target: original.target.deviceID.rawValue)
 +                let target = (id: original.target.deviceID.rawValue, port: routed.service.endpoint.port)
-+                await diagnostics.record("verify", "started", target: target)
++                await diagnostics.record("verify", "started", target: target, generation: generation)
                  do throws(NativeSessionFailure) {
                      try await native.verifyRemotePairing(routed)
 -                    await diagnostics.record("verify", "succeeded", target: original.target.deviceID.rawValue)
-+                    await diagnostics.record("verify", "succeeded", target: target)
++                    await diagnostics.record("verify", "succeeded", target: target, generation: generation)
                  } catch {
 -                    await diagnostics.record("verify", "failed", failure: error, target: original.target.deviceID.rawValue)
-+                    await diagnostics.record("verify", "failed", failure: error, target: target)
++                    await diagnostics.record("verify", "failed", failure: error, target: target, generation: generation)
                      throw error
                  }
              })
@@ -1305,6 +1351,36 @@
      let snapshot = await diagnostics.snapshot()
      #expect(snapshot.verificationSuccesses == 0)
      #expect(snapshot.events.last?.stage == "pair_verify_m2_signature")
+@@ -114,3 +141,29 @@
+     #expect(!json.contains("synthetic-device"))
+     #expect(!json.contains("synthetic-peer"))
+ }
++
++@Test func aStoppedBrowserCannotReplaceTheLatestVerification() async throws {
++    let diagnostics = RouteDiagnostics(mode: ConnectionRoute.phoneControlMode)
++    let previous = await diagnostics.beginDiscovery()
++    let target = (id: "unit-test-phone", port: UInt16(51000))
++    await diagnostics.record("verify", "started", target: target, generation: previous)
++    let next = await diagnostics.beginDiscovery()
++    let empty = await diagnostics.verification(for: target.id)
++    #expect(empty == nil)
++    let transient = NativeSessionFailure(code: "remote_pairing_connect_failed", stage: "pair_verify", retryable: true)
++    await diagnostics.record("verify", "failed", failure: transient, target: target, generation: next)
++    let result = await diagnostics.verification(for: target.id)
++    #expect(result?.1 == "temporary")
++    let detail = await diagnostics.diagnostic(for: target.id)
++    #expect(detail?.reason == "pair_verify / remote_pairing_connect_failed")
++    await diagnostics.record("verify", "succeeded", target: target, generation: previous)
++    let unchanged = await diagnostics.verification(for: target.id)
++    #expect(unchanged?.0 == result?.0)
++    #expect(unchanged?.1 == "temporary")
++    let snapshot = await diagnostics.snapshot()
++    #expect(snapshot.verificationSuccesses == 0)
++    let rejection = NativeSessionFailure(code: "pair_verify_failed", stage: "pair_verify_peer_rejection", retryable: true)
++    await diagnostics.record("verify", "failed", failure: rejection, target: target, generation: next)
++    let finalResult = await diagnostics.verification(for: target.id)
++    #expect(finalResult?.1 == "rejected")
++}
 --- a/Runtime/Tests/PhoneProbeCoreTests/ConnectionRouteTests.swift
 +++ b/Runtime/Tests/PhoneProbeCoreTests/ConnectionRouteTests.swift
 @@ -16,6 +16,15 @@
@@ -1337,38 +1413,251 @@
      private(set) var routeMessage = "Enable LocalDevVPN, then keep Wi-Fi on for discovery."
      private(set) var applyingRoute = false
  
-@@ -388,7 +388,6 @@
+@@ -387,13 +387,21 @@
+     }
  
      func prepare() async {
-         guard !initialized else { return }
+-        guard !initialized else { return }
 -        routeMode = .localVPN
++        if initialized {
++            // A user-initiated reconnect after stop must not reuse the old
++            // browser or a stale reachable result. Retain the pairing vault.
++            if canStart, !availability.isRunning, let observer = routeDiagnostics, let freshClient {
++                let id = await observer.beginDiscovery()
++                guard observer === routeDiagnostics else { return }
++                client = freshClient(id)
++            }
++            return
++        }
          vpnPeer = TunnelConfiguration.standard.deviceAddress
          await configureClient()
      }
-@@ -408,6 +407,10 @@
+ 
+-    @ObservationIgnored private var freshClient: (() -> DeviceHubClient)?
++    @ObservationIgnored private var freshClient: ((UUID) -> DeviceHubClient)?
+     func restartPhoneDiscovery() async throws {
+         guard canStart, !backgrounded, let freshClient else { return }
+         let observer = routeDiagnostics
+@@ -402,12 +410,21 @@
+         guard canStart, !backgrounded, !discoveryStoppedByUser, observer === routeDiagnostics else { return }
+         // DeviceHub schedules Bonjour teardown asynchronously. A fresh browser
+         // isolates this attempt from late cleanup while reusing the same vault.
+-        client = freshClient()
++        guard let observer else { return }
++        let id = await observer.beginDiscovery()
++        guard observer === routeDiagnostics else { return }
++        client = freshClient(id)
++        try Task.checkCancellation()
++        guard canStart, !backgrounded, !discoveryStoppedByUser else { return }
+         startDiscovery()
+     }
  
      func verification(for id: String) async -> (Int, String)? {
          await routeDiagnostics?.verification(for: id)
 +    }
 +
-+    func verificationPort(for id: String) async -> UInt16? {
-+        await routeDiagnostics?.verificationPort(for: id)
++    func verificationDetail(for id: String) async -> (port: UInt16, reason: String?)? {
++        await routeDiagnostics?.diagnostic(for: id)
      }
  
      func phoneNetworkProbe() -> PhoneNetworkProbe { PhoneNetworkProbe() }
+@@ -423,18 +440,19 @@
+             routeDiagnostics = routeRecorder
+             // Use only the screenshot service. Starting the display stream
+             // coincided with loss of microphone input across apps on iOS.
+-            let native = RoutedNativeClient.wrap(try NativeSessionClient.deviceHubLive(probeScreenshots: true),
+-                route: route, diagnostics: routeRecorder)
++            let transport = try NativeSessionClient.deviceHubLive(probeScreenshots: true)
+             let configuration = try DeviceHubTransportConfiguration(
+                 controllerDisplayName: "SkyPhone", controllerModel: "Mac17,7",
+                 remoteTargetPolicy: .authenticatedDevices)
+             let vault = pairingVault
+-            let makeClient = {
+-                DeviceHubClient.live(nativeSessions: native, configuration: configuration,
++            let makeClient = { (id: UUID) -> DeviceHubClient in
++                let native = RoutedNativeClient.wrap(transport, route: route, diagnostics: routeRecorder, generation: id)
++                return DeviceHubClient.live(nativeSessions: native, configuration: configuration,
+                     diagnostics: diagnostics.recorder, pairingPersistence: vault)
+             }
+             freshClient = makeClient
+-            client = makeClient()
++            let id = await routeRecorder.beginDiscovery()
++            client = makeClient(id)
+             devices = try await client!.pairedDevices()
+             initialized = true
+             message = "Keep LocalDevVPN enabled. Your saved pairing will be verified through the selected route."
 --- a/Examples/CellUseDemo/PhoneSetup.swift
 +++ b/Examples/CellUseDemo/PhoneSetup.swift
-@@ -912,7 +912,13 @@
+@@ -29,6 +29,10 @@
+     @State private var issue = ""
+     @State private var openSettings = false
+     @State private var retryPair = false
++    @State private var discoveryProblem: DiscoveryIssue?
++    private var offerNewCode: Bool {
++        retryPair || discoveryProblem?.offersFreshCode == true
++    }
+     private enum DiscoveryStatus {
+         case checking, visibleLocally, unavailable, notVisible, denied, stopped
+ 
+@@ -118,7 +122,18 @@
+         case .choose: skyText("Which iPhone is this?", "你正在使用哪台 iPhone？")
+         case .finding: preparingImage ? skyText("Preparing your iPhone", "正在准备 iPhone") : skyText("Checking your iPhone", "正在检查 iPhone")
+         case .ready: skyText("You’re all set", "设置完成")
+-        case .failed: missingImage == nil ? skyText("Let’s try again", "请重试") : (preparationStep == nil ? skyText("Prepare phone control", "准备手机控制") : skyText("Preparation stopped", "准备已中断"))
++        case .failed:
++            if missingImage != nil {
++                preparationStep == nil ? skyText("Prepare phone control", "准备手机控制") : skyText("Preparation stopped", "准备已中断")
++            } else if discoveryProblem == .verificationFailed || discoveryProblem == .verificationRejected {
++                skyText("Connection not verified", "连接验证未通过")
++            } else if discoveryProblem == .noResponse || discoveryProblem == .browserStopped {
++                skyText("iPhone unavailable", "未连接到 iPhone")
++            } else if retryPair {
++                skyText("Pairing interrupted", "配对未完成")
++            } else {
++                skyText("Setup paused", "设置已暂停")
++            }
+         }
+     }
+     private var modeDetail: String { skyText("\(appName) needs this to control your \(deviceName).", "\(appName) 需要开启此选项才能控制你的 \(deviceName)。") }
+@@ -221,7 +236,7 @@
+                     .padding(.horizontal,24).padding(.vertical,12)
+             }
+         }
+-        .navigationTitle(skyText("Phone setup", "手机设置")).navigationBarTitleDisplayMode(.inline)
++        .navigationTitle(skyText("Phone setup", "手机设置") + " · 113.3").navigationBarTitleDisplayMode(.inline)
+         .toolbar {
+             ToolbarItem(placement:.cancellationAction) {
+                 Button((busy && stage != .reveal) || stage == .choose ? skyText("Cancel", "取消") : skyText("Close", "关闭")) {
+@@ -241,7 +256,7 @@
+                             Button(model.localConnection.external ? skyText("Stop phone control", "停止手机控制") : skyText("Disconnect", "断开连接"),systemImage:"power",role:.destructive) { disconnect() }
+                         }
+                         if !model.devices.isEmpty {
+-                            Button(skyText("Pair again", "重新配对"),systemImage:"arrow.clockwise") { journey.record(.recovery(.pairAgain)); begin(forcePair:true) }
++                            Button(skyText("Get a new pairing code", "获取新配对码"),systemImage:"arrow.clockwise") { requestNewCode() }
+                         }
+                     } label: { Image(systemName:"ellipsis.circle") }.accessibilityLabel(skyText("More options", "更多选项"))
+                 }
+@@ -447,6 +462,7 @@
+             ForEach(model.devices) { device in
+                 Button(device.name) { work = Task { await find(device) } }.buttonStyle(.bordered)
+             }
++            newCodeButton
+         case .ready:
+             VStack(spacing:16) {
+                 item("checkmark.circle.fill", skyText("Screen connected", "屏幕已连接"),
+@@ -583,7 +599,11 @@
+                 endDiscovery(continueSetup:true)
+             }
+         case .welcome:
+-            primary(returning ? skyText("Reconnect", "重新连接") : skyText("Continue", "继续")) { begin() }
++            primary(returning ? skyText("Use saved pairing", "使用已有配对连接") : skyText("Continue", "继续")) { begin() }
++            if !model.hasSession && model.agentRun == nil {
++                Button(skyText("Get a new pairing code", "获取新配对码")) { requestNewCode() }
++                    .frame(minHeight:44).disabled(model.closing)
++            }
+         case .expired:
+             primary(skyText("Get a new code", "获取新配对码")) {
+                 guard stage == .expired, !model.pairedNow else { return }
+@@ -605,20 +625,38 @@
+                 Button(skyText("Check again without downloading", "仅重新检查，暂不下载")) { journey.record(.recovery(.checkWithoutDownload)); begin() }
+             } else {
+                 if openSettings { appSettingsButton }
+-                if phoneCheck == .discovery && connectionSource == .saved && !retryPair {
+-                    Button(skyText("Pair again", "重新配对")) {
+-                        journey.record(.recovery(.pairAgain))
+-                        begin(forcePair:true)
+-                    }.frame(minHeight:44)
+-                }
+-                primary(retryPair ? (connectionSource == .saved ? skyText("Pair again", "重新配对") : skyText("Get a new code", "获取新配对码")) : skyText("Try again", "重试")) {
+-                    journey.record(.recovery(retryPair ? .pairAgain : .retry))
+-                    begin(forcePair:retryPair)
++                if offerNewCode {
++                    newCodeButton
++                    if !retryPair && !model.devices.isEmpty {
++                        Button(skyText("Use saved pairing", "使用已有配对连接")) {
++                            journey.record(.recovery(.retry))
++                            begin()
++                        }.frame(minHeight:44).disabled(model.closing)
++                    }
++                } else {
++                    primary(skyText("Check again", "重新检查")) {
++                        journey.record(.recovery(.retry))
++                        begin()
++                    }
+                 }
+             }
+             reportButton
+         default: EmptyView()
+         }
++    }
++
++    private var newCodeButton: some View {
++        primary(skyText("Get a new pairing code", "获取新配对码")) { requestNewCode() }
++            .accessibilityIdentifier("skyphone.freshPairingCode")
++    }
++
++    // Only an explicit tap may create a replacement pairing request. No
++    // stored record is removed, and setup still checks the shared VPN first.
++    private func requestNewCode() {
++        guard !busy, !model.closing, !model.pairing else { return }
++        journey.record(.recovery(.newCodeRequested))
++        needsReplacementCode = false
++        begin(forcePair:true, refreshed:true)
+     }
+ 
+     private func primary(_ text:String, action:@escaping ()->Void) -> some View {
+@@ -772,6 +810,7 @@
+ 
+     private func begin(forcePair:Bool = false, refreshed:Bool = false) {
+         phoneCheck = nil
++        discoveryProblem = nil
+         connectionSource = nil
+         preparationStep = nil
+         missingImage = nil
+@@ -872,6 +911,7 @@
+         preparationStep = nil
+         missingImage = nil
+         phoneCheck = nil
++        discoveryProblem = nil
+         let source: SetupJourney.ConnectionSource = prepareImage ? .preparation : (justPaired ? .newPairing : .saved)
+         connectionSource = source
+         preparingImage = prepareImage
+@@ -886,6 +926,12 @@
+         stage = .finding
+         do {
+             try Task.checkCancellation()
++            // A browser from before the save can still have a decision for
++            // the old record. Read the committed pairing from a fresh client.
++            if justPaired {
++                try await model.restartPhoneDiscovery()
++                try Task.checkCancellation()
++            }
+             try await model.waitForPhone(selected, preparingImage:prepareImage, savedPairing:source == .saved, check: { check in
+                 phoneCheck = check
+                 journey.record(.step(check.diagnosticStep))
+@@ -912,7 +958,25 @@
              case .noResponse: source.discoveryFailure
              }
              journey.record(.blocked(reason))
 -            fail(skyMessage(model.localConnection.guidance(issue)), settings:issue == .localNetworkDenied || issue == .noResponse,
 +            var guidance = skyMessage(model.localConnection.guidance(issue))
-+            if issue == .verificationFailed,
-+               let port = await model.verificationPort(for: selected.id.rawValue) {
-+                guidance += "\n\n" + skyText("Pairing port used (Bonjour) ", "本次配对端口（自动识别）") + String(port)
++            if issue == .verificationFailed {
++                guidance = justPaired
++                    ? skyText("The new pairing was saved. The local connection could not be verified.",
++                              "新配对已保存，后续的本机连接验证未通过。")
++                    : skyText("The saved pairing could not connect. Get a new code to pair again.",
++                              "已有配对未能建立连接。轻点下方按钮可直接获取新配对码。")
++                if let detail = await model.verificationDetail(for: selected.id.rawValue) {
++                    guidance += "\n\n" + skyText("Pairing port  ", "本次配对端口  ") + String(detail.port)
++                    if let reason = detail.reason { guidance += "\n" + reason }
++                    else { guidance += "\n" + skyText("No verification response in time.", "未在规定时间内收到验证结果。") }
++                }
++            } else if issue == .noResponse {
++                guidance = skyText("Discovery did not find a usable device. Check Wi-Fi and Local Network permission.",
++                                   "设备发现未收到可用的回应。请检查无线局域网和本地网络权限。")
 +            }
 +            guard !Task.isCancelled else { return }
++            discoveryProblem = issue
 +            fail(guidance, settings:issue == .localNetworkDenied || issue == .noResponse,
                   pair:issue == .verificationRejected)
              return
@@ -1384,3 +1673,223 @@
          else { return false }
          return VPNRouteCheck.status(for:route) == .tunnel
      }
+--- a/Examples/CellUseDemo/GlideReconnect.swift
++++ b/Examples/CellUseDemo/GlideReconnect.swift
+@@ -16,6 +16,13 @@
+ 
+ enum DiscoveryIssue: String, Error {
+     case vpnDisconnected, localNetworkDenied, verificationRejected, verificationFailed, browserStopped, noResponse
++
++    var offersFreshCode: Bool {
++        switch self {
++        case .verificationFailed, .verificationRejected, .browserStopped, .noResponse: true
++        case .vpnDisconnected, .localNetworkDenied: false
++        }
++    }
+ 
+     var guidance: String {
+         switch self {
+@@ -221,9 +228,12 @@
+         let probe = phoneNetworkProbe()
+         defer { probe.stop() }
+         let id = selected.id.rawValue
+-        var baseline = await verification(for: id)?.0 ?? 0
++        let initial = await verification(for: id)
++        var baseline = initial?.0 ?? 0
++        var checkingPair = initial?.1 == "started"
+         var restarted = false
+-        var verifiedAttempt = false
++        var retryAfterTransport: Int?
++        var retryAuthenticated = false
+         func blocked(_ issue: DiscoveryIssue) -> DiscoveryIssue {
+             if issue == .verificationRejected { outcome = .rejection }
+             SkyPhoneAnalytics.discovery(issue.rawValue, restarted: restarted)
+@@ -262,6 +272,7 @@
+         let ordinaryDeadline = started.advanced(by: .seconds(10))
+         let restartAt = started.advanced(by: .seconds(preparingImage ? 8 : 2))
+         var deadline = started.advanced(by: .seconds(preparingImage ? 25 : 5))
++        if checkingPair && !preparingImage { deadline = ordinaryDeadline }
+         while ContinuousClock.now < deadline {
+             try Task.checkCancellation()
+             if requested {
+@@ -277,7 +288,42 @@
+                 UserDefaults.standard.set(true,forKey:"glide.connectedOnce")
+                 return
+             }
+-            if !requested, !backgrounded, canStart, discoveryActive,
++            // Read the current decision before considering any reachable
++            // snapshot. Hold an active handshake until its bounded deadline.
++            if !requested, !backgrounded {
++                let state = await verification(for: id)
++                try Task.checkCancellation()
++                if ContinuousClock.now >= deadline { break }
++                if let (sequence, status) = state, sequence > baseline {
++                    baseline = sequence
++                    checkingPair = status == "started"
++                    if checkingPair && !preparingImage { deadline = ordinaryDeadline }
++                    switch status {
++                    case "rejected": throw blocked(.verificationRejected)
++                    case "failed": throw blocked(.verificationFailed)
++                    case "temporary":
++                        guard !preparingImage, retryAfterTransport == nil, retrySnapshot == nil,
++                              !backgrounded, canStart else { throw blocked(.verificationFailed) }
++                        if probe.denied { throw blocked(.localNetworkDenied) }
++                        guard localConnection.status == .connected else { throw blocked(.vpnDisconnected) }
++                        retryAfterTransport = discoverySnapshots
++                        retryAuthenticated = false
++                        restarted = true
++                        deadline = ordinaryDeadline
++                        try await restartPhoneDiscovery()
++                        continue
++                    case "succeeded":
++                        retryAuthenticated = true
++                    default: break
++                    }
++                }
++                if probe.denied { throw blocked(.localNetworkDenied) }
++                if retryAfterTransport != nil && localConnection.status != .connected {
++                    throw blocked(.vpnDisconnected)
++                }
++            }
++            if !requested, !backgrounded, !checkingPair, canStart, discoveryActive,
++               retryAfterTransport.map({ retryAuthenticated && discoverySnapshots > $0 }) ?? true,
+                retrySnapshot.map({ discoverySnapshots > $0 }) ?? true,
+                let target = devices.first(where:{ $0.id == selected.id && $0.reachability == .reachable }) {
+                 if preparingImage && !skyphone_arm_ddi(token) { throw GlideReconnectError.busy }
+@@ -288,19 +334,11 @@
+                 deadline = preparingImage ? ContinuousClock.now.advanced(by: .seconds(270)) : ordinaryDeadline
+                 if restarted && retrySnapshot == nil { SkyPhoneAnalytics.discovery("rediscovered", restarted: true) }
+             }
+-            if !requested, !backgrounded {
+-                let result = await verification(for: id)
+-                try Task.checkCancellation()
+-                if let (sequence, outcome) = result, sequence > baseline {
+-                    if outcome == "rejected" { throw blocked(.verificationRejected) }
+-                    verifiedAttempt = outcome == "failed"
+-                }
+-                if probe.denied { throw blocked(.localNetworkDenied) }
+-                if !restarted, canStart, !discoveryActive || ContinuousClock.now >= restartAt {
+-                    restarted = true
+-                    SkyPhoneAnalytics.discovery("restart", restarted: true)
+-                    try await restartPhoneDiscovery()
+-                }
++            if !requested, !backgrounded, !restarted, canStart, !checkingPair,
++               !discoveryActive || ContinuousClock.now >= restartAt {
++                restarted = true
++                SkyPhoneAnalytics.discovery("restart", restarted: true)
++                try await restartPhoneDiscovery()
+             }
+             if requested && !connecting && !hasSession {
+                 if lastFailure == .peerAuthenticationFailed || lastFailure == .pairingRejected {
+@@ -318,6 +356,7 @@
+                 if !closing {
+                     if let (sequence, result) = await verification(for: id), sequence > baseline {
+                         if result == "rejected" { throw blocked(.verificationRejected) }
++                        if result == "failed" { throw blocked(.verificationFailed) }
+                         baseline = sequence
+                     }
+                     try Task.checkCancellation()
+@@ -328,7 +367,8 @@
+                     restarted = true
+                     retrySnapshot = discoverySnapshots
+                     requested = false
+-                    verifiedAttempt = false
++                    checkingPair = false
++                    retryAuthenticated = false
+                     report(.discovery)
+                     try await restartPhoneDiscovery()
+                     continue
+@@ -342,7 +382,7 @@
+         if !requested {
+             if probe.denied { throw blocked(.localNetworkDenied) }
+             if localConnection.status != .connected { throw blocked(.vpnDisconnected) }
+-            if verifiedAttempt { throw blocked(.verificationFailed) }
++            if checkingPair || retryAfterTransport != nil { throw blocked(.verificationFailed) }
+             throw blocked(discoveryActive ? .noResponse : .browserStopped)
+         }
+         throw GlideReconnectError.unavailable
+--- a/Scripts/test-reconnect.sh
++++ b/Scripts/test-reconnect.sh
+@@ -432,6 +432,58 @@
+             if mode == "repeat" { precondition(checks.last == .firstFrame) }
+             if ["expired","stale"].contains(mode) { precondition(start.duration(to:ContinuousClock.now) == .seconds(10)) }
+         }
++        precondition(DiscoveryIssue.verificationFailed.offersFreshCode)
++        precondition(DiscoveryIssue.verificationRejected.offersFreshCode)
++        precondition(DiscoveryIssue.noResponse.offersFreshCode)
++        precondition(!DiscoveryIssue.vpnDisconnected.offersFreshCode)
++        precondition(!DiscoveryIssue.localNetworkDenied.offersFreshCode)
++        for saved in [true, false] {
++            // The old two-second browser reset interrupted a live verification.
++            let slow = ProbeModel()
++            slow.discoveryActive = true
++            slow.devices[0].reachability = .unavailable
++            let beganCheck = ContinuousClock.now
++            ContinuousClock.tick = {
++                let seconds = beganCheck.duration(to: ContinuousClock.now).components.seconds
++                if seconds == 1 { slow.verificationResult = (1,"started") }
++                if seconds == 6 {
++                    slow.devices[0].reachability = .reachable
++                    slow.verificationResult = (2,"succeeded")
++                }
++            }
++            try await slow.waitForPhone(target, savedPairing:saved)
++            precondition(slow.restarts == 0 && slow.readyToStream && slow.connects == 1)
++            for kind in ["recover", "rejected", "failed", "twice", "stale"] {
++                let attempt = ProbeModel()
++                attempt.discoveryActive = true
++                attempt.devices[0].reachability = .unavailable
++                attempt.publishSnapshot = kind != "stale"
++                var turn = 0
++                ContinuousClock.tick = {
++                    turn += 1
++                    if turn == 1 {
++                        attempt.devices[0].reachability = .reachable
++                        let status = (kind == "rejected" || kind == "failed") ? kind : "temporary"
++                        attempt.verificationResult = (1,status)
++                    } else if turn == 2 {
++                        attempt.verificationResult = (2, kind == "twice" ? "temporary" : "succeeded")
++                    }
++                }
++                do {
++                    try await attempt.waitForPhone(target, savedPairing:saved)
++                    precondition(kind == "recover" && attempt.readyToStream)
++                } catch DiscoveryIssue.verificationRejected {
++                    precondition(kind == "rejected")
++                } catch DiscoveryIssue.verificationFailed {
++                    precondition(["twice","failed","stale"].contains(kind))
++                }
++                precondition(attempt.restarts == ((kind == "rejected" || kind == "failed") ? 0 : 1))
++                precondition(attempt.connects == (kind == "recover" ? 1 : 0))
++                precondition(turn <= 10)
++            }
++        }
++        ContinuousClock.tick = nil
++        print("Saved and fresh pairings passed slow verification, temporary failure, hard failure, stale result and rejection checks")
+         print("Discovery and preparation deadlines, overlap, cancellation, cleanup, reconnect, repeated screenshot sessions and landscape frame freshness passed")
+     }
+ }
+--- a/Scripts/test-skyphone.py
++++ b/Scripts/test-skyphone.py
+@@ -48,6 +48,21 @@
+         self.assertNotIn('skyMessage(note.text)',app('GlideHome'))
+         self.assertIn('Text(verbatim:note.text)', (ROOT/'Examples/SkydiveActivity/SkydiveWidget.swift').read_text(encoding='utf8'))
+         self.assertIn('仅用于配对',app('ProbeModel'))
++    def test_get_code_is_independent_of_the_saved_device_list(self):
++        setup = app("PhoneSetup")
++        buttons = setup.split("private var buttons: some View",1)[1]
++        failure = buttons.split("case .failed:",1)[1].split("default: EmptyView()",1)[0]
++        self.assertIn("if offerNewCode {",failure)
++        self.assertIn("newCodeButton",failure.split("if offerNewCode {",1)[1].split("if !retryPair",1)[0])
++        action = buttons.split("private func requestNewCode()",1)[1].split("private func primary(",1)[0]
++        self.assertIn("begin(forcePair:true, refreshed:true)",action)
++        self.assertIn("if refreshed { pair(refreshed:true) }",setup)
++        self.assertIn("model.startPairing(journey:journey)",setup)
++        self.assertIn("case .waitingForCodeEntry(let code):",app("ProbeModel"))
++        self.assertNotIn("connectionSource == .saved && !retryPair",failure)
++        self.assertIn("discoveryProblem = issue",setup)
++        self.assertIn("try await model.restartPhoneDiscovery()",setup)
++        self.assertIn("case .failed: return issue",setup)
+     def test_literal_maps(self):
+         text=app('SkyMessages')
+         pairs=re.findall(r'^\s*("(?:[^"\\]|\\.)*"):\s*("(?:[^"\\]|\\.)*")',text,re.M)

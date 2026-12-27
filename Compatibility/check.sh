@@ -25,3 +25,4 @@ swiftc -swift-version 6 -parse-as-library "$app/WeChatUtterance.swift" Tests/Utt
 python3 Scripts/test-skyphone.py
 python3 Scripts/test-public-release.py
 python3 Scripts/test-local-loop.py
+bash Scripts/test-reconnect.sh
