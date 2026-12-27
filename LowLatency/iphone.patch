@@ -8,7 +8,7 @@
 +  <key>CFBundleDisplayName</key><string>SkyPhone LL</string>
    <key>CFBundleShortVersionString</key><string>0.32.0</string>
 -  <key>CFBundleVersion</key><string>113</string>
-+  <key>CFBundleVersion</key><string>113.1</string>
++  <key>CFBundleVersion</key><string>113.2</string>
    <key>NSExtension</key><dict>
      <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
    </dict>
@@ -31,7 +31,7 @@
 +    <key>CFBundleURLSchemes</key><array><string>skyphone-ll</string></array>
    </dict></array>
 -  <key>CFBundleVersion</key><string>113</string>
-+  <key>CFBundleVersion</key><string>113.1</string>
++  <key>CFBundleVersion</key><string>113.2</string>
    <key>SkyPhoneFeedbackEnabled</key><string>$(SKYPHONE_FEEDBACK_ENABLED)</string>
    <key>SkyPhoneFeedbackHost</key><string>$(SKYPHONE_FEEDBACK_HOST)</string>
    <key>SkyPhoneReviewCode</key><string>$(SKYPHONE_REVIEW_CODE)</string>
@@ -42,7 +42,7 @@
    <key>CFBundleDisplayName</key><string>SkyPhone 中文输入</string>
    <key>CFBundleShortVersionString</key><string>0.32.0</string>
 -  <key>CFBundleVersion</key><string>113</string>
-+  <key>CFBundleVersion</key><string>113.1</string>
++  <key>CFBundleVersion</key><string>113.2</string>
    <key>NSExtension</key><dict>
      <key>NSExtensionPointIdentifier</key><string>com.apple.keyboard-service</string>
      <key>NSExtensionPrincipalClass</key><string>$(PRODUCT_MODULE_NAME).KeyboardViewController</string>
@@ -818,10 +818,21 @@
      @AppStorage("skyphone.autoRecover.v1") private var autoRecover = false
      @State private var route: SkyProbeState = .waiting
      @State private var website: SkyProbeState = .waiting
-@@ -96,6 +100,28 @@
+@@ -69,6 +73,9 @@
+                 choice(true, skyText("Keep my VPN", "沿用手机代理"),
+                        skyText("Use one VPN for the local route and your existing internet connection.",
+                                "保留原来的节点，用同一个 VPN 处理手机控制和上网。"))
++                LabeledContent(skyText("Pairing port", "配对端口")) {
++                    Text(skyText("Automatic (Bonjour)", "自动识别（Bonjour）"))
++                }.accessibilityIdentifier("skyphone.automaticPairingPort")
+                 #if !SKY_EXTERNAL_ONLY
+                 choice(false, skyText("Built-in local VPN", "SkyPhone 内置 VPN"),
+                        skyText("For networks that can reach ChatGPT without a proxy. This may disconnect another VPN.",
+@@ -95,6 +102,28 @@
+                 }
                  .listRowBackground(SkyReadingSurface())
              }
-             Section {
++            Section {
 +                Toggle(isOn:$adaptive) {
 +                    Label(skyText("Low-latency video", "低延迟传屏"), systemImage:"speedometer")
 +                }.disabled(live.active)
@@ -843,10 +854,9 @@
 +                Text(skyText("Adapts video to network delay and available bandwidth. Turn off for original pacing. If the service rejects the optional model, disable it and reconnect.",
 +                             "按网络延迟和可用带宽调整画面，拥堵时优先保障语音。关闭传屏优化可对比原版。如果服务拒绝极速模型，请关闭该选项后重连。"))
 +            }.listRowBackground(SkyReadingSurface())
-+            Section {
+             Section {
                  Toggle(isOn:$autoRecover) {
                      Label(skyText("Reconnect automatically", "断线后自动重连"),systemImage:"arrow.triangle.2.circlepath")
-                 }
 --- a/Examples/CellUseDemo/WeChatSpeech.swift
 +++ b/Examples/CellUseDemo/WeChatSpeech.swift
 @@ -1,3 +1,4 @@
@@ -1165,3 +1175,212 @@
      require(info.get('SkyPhoneFeedbackEnabled') == 'NO' and
              not any(info.get(key) for key in ('SkyPhoneFeedbackHost', 'SkyPhoneReviewCode', 'SkyPhoneMixpanelToken')),
              'Remove private feedback, review and analytics configuration before release')
+--- a/Runtime/Sources/PhoneProbeCore/ConnectionRoute.swift
++++ b/Runtime/Sources/PhoneProbeCore/ConnectionRoute.swift
+@@ -8,6 +8,10 @@
+         case vpnAdvertisedPort
+         case direct
+     }
++
++    /// SkyPhone LL keeps the VPN peer, but RemotePairing can advertise a new
++    /// port after a system restart. Use the resolved endpoint on every request.
++    public static let phoneControlMode: Mode = .vpnAdvertisedPort
+ 
+     public enum ValidationError: Error { case invalidPeer }
+     public let mode: Mode
+--- a/Runtime/Sources/PhoneProbeRouting/RoutedNativeClient.swift
++++ b/Runtime/Sources/PhoneProbeRouting/RoutedNativeClient.swift
+@@ -18,19 +18,24 @@
+         var events: [Event] = []
+     }
+     // Kept in memory only. Do not include device identifiers in exported diagnostics.
+-    private var checks: [String: (Int, String)] = [:]
+-    func verification(for id: String) -> (Int, String)? { checks[id] }
++    private var checks: [String: (sequence: Int, outcome: String, port: UInt16)] = [:]
++    func verification(for id: String) -> (Int, String)? {
++        checks[id].map { ($0.sequence, $0.outcome) }
++    }
++    // Display only on the phone. No endpoints are added to exported snapshots.
++    func verificationPort(for id: String) -> UInt16? { checks[id]?.port }
+     private var value: Snapshot
+     private var sequence = 0
+     public init(mode: ConnectionRoute.Mode) { value = Snapshot(mode: mode) }
+     func snapshot() -> Snapshot { value }
+     func path(_ path: VPNRouteStatus) { value.path = path }
+-    func record(_ operation: String, _ outcome: String, failure: NativeSessionFailure? = nil, target: String? = nil) {
++    func record(_ operation: String, _ outcome: String, failure: NativeSessionFailure? = nil,
++                target: (id: String, port: UInt16)? = nil) {
+         sequence += 1
+         if let target {
+             let rejected = failure?.stage == "pair_verify_m2_authentication" ||
+                 failure?.stage == "pair_verify_peer_rejection"
+-            checks[target] = (sequence, rejected ? "rejected" : outcome)
++            checks[target.id] = (sequence, rejected ? "rejected" : outcome, target.port)
+         }
+         if operation == "verify", outcome == "started" { value.verificationAttempts += 1 }
+         if operation == "verify", outcome == "succeeded" { value.verificationSuccesses += 1 }
+@@ -82,12 +87,13 @@
+             verifyRemotePairing: { (original) async throws(NativeSessionFailure) in
+                 try await validateRoute(route, diagnostics: diagnostics, check: check)
+                 let routed = try request(original, route: route)
+-                await diagnostics.record("verify", "started", target: original.target.deviceID.rawValue)
++                let target = (id: original.target.deviceID.rawValue, port: routed.service.endpoint.port)
++                await diagnostics.record("verify", "started", target: target)
+                 do throws(NativeSessionFailure) {
+                     try await native.verifyRemotePairing(routed)
+-                    await diagnostics.record("verify", "succeeded", target: original.target.deviceID.rawValue)
++                    await diagnostics.record("verify", "succeeded", target: target)
+                 } catch {
+-                    await diagnostics.record("verify", "failed", failure: error, target: original.target.deviceID.rawValue)
++                    await diagnostics.record("verify", "failed", failure: error, target: target)
+                     throw error
+                 }
+             })
+--- a/Runtime/Tests/PhoneProbeRoutingTests/RoutedNativeClientTests.swift
++++ b/Runtime/Tests/PhoneProbeRoutingTests/RoutedNativeClientTests.swift
+@@ -5,7 +5,7 @@
+ import Testing
+ @testable import PhoneProbeRouting
+ 
+-private func fixture() throws -> NativeRemoteSessionRequest {
++private func fixture(port: UInt16 = 54321) throws -> NativeRemoteSessionRequest {
+     try NativeRemoteSessionRequest(generation: SessionGeneration(rawValue: UUID()),
+         controller: NativeControllerIdentity(identifier: UUID(), udid: "synthetic-controller",
+             longTermSecretKey: Data(repeating: 1, count: 32), alternateIRK: Data(repeating: 2, count: 16)),
+@@ -15,7 +15,7 @@
+             displayName: "Fixture", productType: "FixturePhone", completion: .committed),
+         service: NativeRemoteService(endpoint: NativeResolvedEndpoint(family: .ipv6,
+             address: Data([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+-            scopeID: 8, port: 54321), identifier: UUID(), authTags: [Data([1, 2, 3, 4, 5, 6])]))
++            scopeID: 8, port: port), identifier: UUID(), authTags: [Data([1, 2, 3, 4, 5, 6])]))
+ }
+ 
+ private actor Calls {
+@@ -85,6 +85,31 @@
+     #expect(snapshot.verificationAttempts == 1)
+ }
+ 
++@Test func phoneControlTracksBonjourAcrossReconnects() async throws {
++    let route = try ConnectionRoute(mode: ConnectionRoute.phoneControlMode, peer: "10.7.0.1/32")
++    let diagnostics = RouteDiagnostics(mode: route.mode)
++    let calls = Calls()
++    let client = RoutedNativeClient.wrap(stub(calls), route: route, diagnostics: diagnostics, check: { _ in .tunnel })
++    let ports: [UInt16] = [49152, 55432, 61234, 49152]
++    for port in ports {
++        let request = try fixture(port: port)
++        try await client.verifyRemotePairing(request)
++        let selectedPort = await diagnostics.verificationPort(for: "synthetic-device")
++        #expect(selectedPort == port)
++        let session = try await client.makeRemoteSession(request)
++        await session.cancel()
++    }
++    let requests = await calls.requests
++    let expected = ports.flatMap { [$0, $0] }
++    let actual = requests.map { $0.service.endpoint.port }
++    #expect(actual == expected)
++    #expect(requests.allSatisfy { $0.service.endpoint.address == Data([10, 7, 0, 1]) })
++    let snapshot = await diagnostics.snapshot()
++    let json = String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self)
++    #expect(!json.contains("55432"))
++    #expect(!json.contains("synthetic-device"))
++}
++
+ @Test(arguments: [VPNRouteStatus.localAddress, .otherInterface, .unavailable])
+ func missingVPNNeverCallsNativeTransport(_ status: VPNRouteStatus) async throws {
+     let calls = Calls()
+@@ -100,12 +125,14 @@
+ 
+ @Test func authenticationFailureIsPreservedWithoutFallbackOrFalseSuccess() async throws {
+     let calls = Calls()
+-    let diagnostics = RouteDiagnostics(mode: .localVPN)
++    let diagnostics = RouteDiagnostics(mode: ConnectionRoute.phoneControlMode)
+     let failure = NativeSessionFailure(code: "pair_verify_failed", stage: "pair_verify_m2_signature", retryable: false)
+     let client = RoutedNativeClient.wrap(stub(calls, failure: failure),
+-        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"), diagnostics: diagnostics, check: { _ in .tunnel })
++        route: try ConnectionRoute(mode: ConnectionRoute.phoneControlMode, peer: "10.7.0.1"), diagnostics: diagnostics, check: { _ in .tunnel })
+     await #expect(throws: failure) { try await client.verifyRemotePairing(fixture()) }
+     #expect(await calls.requests.count == 1)
++    let port = await diagnostics.verificationPort(for: "synthetic-device")
++    #expect(port == 54321)
+     let snapshot = await diagnostics.snapshot()
+     #expect(snapshot.verificationSuccesses == 0)
+     #expect(snapshot.events.last?.stage == "pair_verify_m2_signature")
+--- a/Runtime/Tests/PhoneProbeCoreTests/ConnectionRouteTests.swift
++++ b/Runtime/Tests/PhoneProbeCoreTests/ConnectionRouteTests.swift
+@@ -16,6 +16,15 @@
+     #expect(throws: ConnectionRoute.ValidationError.self) { try ConnectionRoute(mode: .localVPN, peer: input) }
+ }
+ 
++@Test func phoneControlUsesEveryNewServicePortAndKeepsTheVPNPeer() throws {
++    let route = try ConnectionRoute(mode: ConnectionRoute.phoneControlMode, peer: "10.7.0.1/32")
++    #expect(route.mode == .vpnAdvertisedPort)
++    #expect(route.peerHost == "10.7.0.1")
++    let sequence: [UInt16] = [49152, 57321, 65535, 51111, 49152]
++    let used = sequence.map { route.port(advertised: $0) }
++    #expect(used == sequence)
++}
++
+ @Test func directRouteDoesNotDependOnVPNConfiguration() throws {
+     let route = try ConnectionRoute(mode: .direct, peer: "")
+     #expect(route.peerBytes.isEmpty)
+--- a/Examples/CellUseDemo/ProbeModel.swift
++++ b/Examples/CellUseDemo/ProbeModel.swift
+@@ -305,9 +305,9 @@
+         (!extendedRun || (continuedWork.running && ProcessInfo.processInfo.systemUptime - runStartedAt <= 25))
+     }
+ 
+-    var routeMode: ConnectionRoute.Mode = .localVPN
++    let routeMode = ConnectionRoute.phoneControlMode
+     var vpnPeer = "10.7.0.1"
+-    private(set) var routeSnapshot = RouteDiagnostics.Snapshot(mode: .localVPN)
++    private(set) var routeSnapshot = RouteDiagnostics.Snapshot(mode: ConnectionRoute.phoneControlMode)
+     private(set) var routeMessage = "Enable LocalDevVPN, then keep Wi-Fi on for discovery."
+     private(set) var applyingRoute = false
+ 
+@@ -388,7 +388,6 @@
+ 
+     func prepare() async {
+         guard !initialized else { return }
+-        routeMode = .localVPN
+         vpnPeer = TunnelConfiguration.standard.deviceAddress
+         await configureClient()
+     }
+@@ -408,6 +407,10 @@
+ 
+     func verification(for id: String) async -> (Int, String)? {
+         await routeDiagnostics?.verification(for: id)
++    }
++
++    func verificationPort(for id: String) async -> UInt16? {
++        await routeDiagnostics?.verificationPort(for: id)
+     }
+ 
+     func phoneNetworkProbe() -> PhoneNetworkProbe { PhoneNetworkProbe() }
+--- a/Examples/CellUseDemo/PhoneSetup.swift
++++ b/Examples/CellUseDemo/PhoneSetup.swift
+@@ -912,7 +912,13 @@
+             case .noResponse: source.discoveryFailure
+             }
+             journey.record(.blocked(reason))
+-            fail(skyMessage(model.localConnection.guidance(issue)), settings:issue == .localNetworkDenied || issue == .noResponse,
++            var guidance = skyMessage(model.localConnection.guidance(issue))
++            if issue == .verificationFailed,
++               let port = await model.verificationPort(for: selected.id.rawValue) {
++                guidance += "\n\n" + skyText("Pairing port used (Bonjour) ", "本次配对端口（自动识别）") + String(port)
++            }
++            guard !Task.isCancelled else { return }
++            fail(guidance, settings:issue == .localNetworkDenied || issue == .noResponse,
+                  pair:issue == .verificationRejected)
+             return
+         } catch GlideReconnectError.busy {
+--- a/Examples/CellUseDemo/SkyPhoneLink.swift
++++ b/Examples/CellUseDemo/SkyPhoneLink.swift
+@@ -53,7 +53,7 @@
+     }
+ 
+     private static func usesTunnel() -> Bool {
+-        guard let route = try? ConnectionRoute(mode:.localVPN,peer:TunnelConfiguration.standard.deviceAddress)
++        guard let route = try? ConnectionRoute(mode:ConnectionRoute.phoneControlMode,peer:TunnelConfiguration.standard.deviceAddress)
+         else { return false }
+         return VPNRouteCheck.status(for:route) == .tunnel
+     }

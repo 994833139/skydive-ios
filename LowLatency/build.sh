@@ -48,7 +48,8 @@ python3 - "$out/$ipa" <<'PY'
 import runpy,sys,zipfile
 with zipfile.ZipFile(sys.argv[1]) as archive:
     info=runpy.run_path('Scripts/verify-release.py')['verify'](archive)
-    assert info["MinimumOSVersion"]=="27.0" and info["CFBundleVersion"]=="113.1"
+    assert info["MinimumOSVersion"]=="27.0" and info["CFBundleVersion"]=="113.2"
+    assert b"skyphone.automaticPairingPort" in archive.read("Payload/CellUseDemo.app/CellUseDemo")
     print(info["CFBundleIdentifier"],info["CFBundleVersion"],info["MinimumOSVersion"])
 PY
 cd "$out"

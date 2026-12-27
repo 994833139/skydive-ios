@@ -10,7 +10,9 @@ Use Xcode 27, Git, XcodeGen, Python 3, ripgrep, Rustup and Cargo on a Mac. The [
 RUNNER_TEMP="$(mktemp -d)" bash LowLatency/build.sh
 ```
 
-The output is `.build/SkyPhone-LowLatency-unsigned.ipa` with a SHA-256 file. A separate portable workflow tests the streaming policy, local command grammar and simulated OCR. Device packaging always requires Xcode 27. The [validated build](https://github.com/994833139/skydive-ios/actions/runs/51888401310) used commit `c5af5e3e1635ffea13fa5a0d327bf5641e0690a4`. Later CI cleanup leaves those app sources and the device workflow unchanged.
+The output is `.build/SkyPhone-LowLatency-unsigned.ipa` with a SHA-256 file. A separate portable workflow tests the streaming policy, local command grammar and simulated OCR. Device packaging always requires Xcode 27. Build 113.2 uses the RemotePairing port resolved by Bonjour for both verification and control. Every new service announcement supplies its own port. The private VPN peer stays at `10.7.0.1`. Device authentication and the loopback check are unchanged. The loopback check uses a separate temporary listener and does not select the port for phone control. The previous [113.1 build](https://github.com/994833139/skydive-ios/actions/runs/51888401310) used a fixed service port.
+
+Open 网络与 VPN and check that 配对端口 shows 自动识别（Bonjour）. For a saved pairing, choose 重新连接. On a verification failure, the setup page shows the port used by the last verification attempt for that device. The port is kept out of exported diagnostic snapshots.
 
 ## Phone setup
 

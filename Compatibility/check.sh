@@ -12,6 +12,7 @@ git checkout --quiet --detach "$commit"
 git apply "$here/iphone.patch"
 app=Examples/CellUseDemo
 swiftc --version
+swift test --package-path Runtime --filter phoneControlUsesEveryNewServicePortAndKeepsTheVPNPeer
 swiftc -frontend -parse "$app"/*.swift Examples/SkyPhoneKeyboard/*.swift "$here/AdaptiveLink.swift"
 # Extract only the platform-independent pacing struct from the CoreVideo file.
 { echo 'import Foundation'; sed -n '/^struct ScreenPacing {/,/^}/p' "$app/SkydiveRenderer.swift"; } > Pacing.swift
