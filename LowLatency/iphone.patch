@@ -1272,7 +1272,7 @@
 +        let selectedPort = await diagnostics.verificationPort(for: "synthetic-device")
 +        #expect(selectedPort == port)
 +        let session = try await client.makeRemoteSession(request)
-+        await session.cancel()
++        try await session.cancel()
 +    }
 +    let requests = await calls.requests
 +    let expected = ports.flatMap { [$0, $0] }
